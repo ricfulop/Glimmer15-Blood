@@ -1,4 +1,4 @@
-# MIT-CBA-Glimmer15-Blood
+# Glimmer15-Blood
 
 **A `1.4 MB` native Blood + Apple Metal inference engine for Muse Glimmer 1.5 30B (multimodal ViT-G/14 + DFlash-2 speculative decoding + 256K paged INT4 KV + 8-client continuous batching + native RLM agent) on Apple Silicon.**
 
@@ -14,7 +14,7 @@
 
 Measured on **Apple M5 Max (128 GB Unified Memory)** against the official `muse-inference` stack and live verification suite (`verify_live.py` -> `ALL_LIVE_CHECKS_PASSED`):
 
-| Metric | Stock `muse-inference` (`model.pte` 8da4w) | `MIT-CBA-Glimmer15-Blood` (`UD-Q2_K_XL` + DFlash-2) | Improvement vs. Stock |
+| Metric | Stock `muse-inference` (`model.pte` 8da4w) | `Glimmer15-Blood` (`UD-Q2_K_XL` + DFlash-2) | Improvement vs. Stock |
 |---|---:|---:|---|
 | **Binary / Runtime Footprint** | Python + PyTorch + ExecuTorch + Helion | **`1.45 MB`** single native binary (`blood_cpp`) | Zero runtime dependencies |
 | **Cold Server Boot** (`--mmproj --dflash --max-batch 8`) | `21.1 s` | **`0.34 s`** (`0.94 s` cold FS cache) | **`62x` faster** (`22x` cold FS) |
@@ -34,9 +34,9 @@ Measured on **Apple M5 Max (128 GB Unified Memory)** against the official `muse-
 
 ---
 
-## 16 GB & 32 GB Mac Comparison: Stock vs. `MIT-CBA-Glimmer15-Blood`
+## 16 GB & 32 GB Mac Comparison: Stock vs. `Glimmer15-Blood`
 
-| Capability / Resource | 16 GB Mac — Stock `muse-inference` | 16 GB Mac — `MIT-CBA-Glimmer15-Blood` | 32 GB Mac — Stock (`serve-32gb.toml`) | 32 GB Mac — `MIT-CBA-Glimmer15-Blood` |
+| Capability / Resource | 16 GB Mac — Stock `muse-inference` | 16 GB Mac — `Glimmer15-Blood` | 32 GB Mac — Stock (`serve-32gb.toml`) | 32 GB Mac — `Glimmer15-Blood` |
 |---|---|---|---|---|
 | **Runs 30B Locally?** | **No (OOM / swap thrash)** — `model.pte` alone is `17.9 GB` (`~19.9 GB` RSS); 16 GB Macs are relegated to remote thin clients | **Yes!** **`11.88 GiB`** steady-state GPU alloc (on-demand vision + paged KV + 8-slot disk LRU); `13.81 GiB` with DFlash-2 on dedicated 16 GB Mac mini | **Yes (tight)** — `~19.0–19.5 GB` RSS leaves only `~12 GB` for macOS + IDE + browser | **Yes (huge headroom)** — **`14.13 GiB`** with DFlash-2 + 8-batch + 256K-cap paged KV + 8-slot disk LRU (`~17+ GB` free for OS/IDE!) |
 | **Max Context Window** | N/A | **64K–256K** (`114.5 MiB` idle KV; lazily paged in 4K slabs) | **128K** (static KV allocation) | **256K** (`114.5 MiB` idle KV at boot; `203 MiB` at 9K tokens) |
@@ -56,8 +56,8 @@ Measured on **Apple M5 Max (128 GB Unified Memory)** against the official `muse-
 Requires `huggingface_hub` (`pip install -U huggingface_hub` or `brew install huggingface-cli`):
 
 ```bash
-git clone https://github.com/ricfulop/MIT-CBA-Glimmer15-Blood.git
-cd MIT-CBA-Glimmer15-Blood
+git clone https://github.com/ricfulop/Glimmer15-Blood.git
+cd Glimmer15-Blood
 ./scripts/install.sh
 ```
 

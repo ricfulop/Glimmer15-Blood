@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Turnkey installer for ric-fulop/MIT-CBA-Glimmer15-Blood (Apple Silicon Native Blood + Metal)
+# Turnkey installer for Glimmer15-Blood (Apple Silicon Native Blood + Metal)
 # Auto-detects 16 GB vs. 32 GB vs. 64-128 GB Macs and installs the optimal profile.
 
 REPO="ric-fulop/MIT-CBA-Glimmer15-Blood"
@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
-  echo "Error: MIT-CBA-Glimmer15-Blood requires Apple Silicon macOS (arm64)." >&2
+  echo "Error: Glimmer15-Blood requires Apple Silicon macOS (arm64)." >&2
   exit 1
 fi
 

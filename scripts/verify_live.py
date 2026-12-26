@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Apple Silicon verification suite for MIT-CBA-Glimmer15-Blood.
+"""Live Apple Silicon verification suite for Glimmer15-Blood.
 
 Verifies:
 1. /v1/models advertises muse-glimmer-1.5-30b-rlm

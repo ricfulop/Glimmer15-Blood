@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Memory-aware launcher for MIT-CBA-Glimmer15-Blood (auto-detects 16 GB / 32 GB / 64-128 GB Macs)
+# Memory-aware launcher for Glimmer15-Blood (auto-detects 16 GB / 32 GB / 64-128 GB Macs)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -95,5 +95,5 @@ if (( ${#EXTRA_ARGS[@]} > 0 )); then
   CMD+=("${EXTRA_ARGS[@]}")
 fi
 
-echo "==> Starting MIT-CBA-Glimmer15-Blood (profile=${PROFILE}, host_ram=${MEM_GB}GB, dflash=${USE_DFLASH}, max_batch=${MAX_BATCH}, max_prefix=${MAX_PREFIX})"
+echo "==> Starting Glimmer15-Blood (profile=${PROFILE}, host_ram=${MEM_GB}GB, dflash=${USE_DFLASH}, max_batch=${MAX_BATCH}, max_prefix=${MAX_PREFIX})"
 exec "${CMD[@]}"

@@ -1,0 +1,161 @@
+namespace bcpp
+
+priv const GM_SYNTH: str = "tests/synth_glimmer.gguf"
+
+priv fn synth_ids() -> Vec<u32> {
+    [1u32, 72, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 33, 32, 84, 104, 105, 115, 32, 105, 115, 32, 103, 108, 105, 109, 109, 101, 114, 32, 49, 46, 53, 33]
+}
+
+priv fn all_finite(v: [f32]) -> bool {
+    for x in v { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+priv fn greedy(g: Gpu, m: Model, ids: [u32], n: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let np = ids.len()
+    let gr = Graph.open(g, m, (np - 1).to_u32() + 16, n + 1, 1)?
+    defer gr.release()
+    gr.prefill(ids[0..np - 1])?
+    let out: Vec<u32> = []
+    let cur = ids[np - 1]
+    for s in 0u32..n {
+        let t = gr.decode_step_ex([cur], [(np - 1).to_u32() + s], [s + 1], 1, true)?
+        out.push(t[0])
+        cur = t[0]
+    }
+    out
+}
+
+test "Graph.open sizes hybrid KV caches and rejects bad agent counts" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM_SYNTH)?
+        let one = Graph.open(g, m, 64, 8, 1)?
+        assert one.prefix_len == 0 && one.max_agents == 1 && one.max_tail == 8
+        assert one.kv_bytes() > 0
+        one.release()
+        let eight = Graph.open(g, m, 64, 8, 8)?
+        assert eight.max_agents == 8
+        eight.release()
+        let bad = try { let _x = Graph.open(g, m, 16, 8, 17)?; "none" } catch { GpuError { message } => message }
+        assert bad != "none"
+    }
+}
+
+test "debug_forward on synthetic Glimmer gives finite outputs of the right size" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM_SYNTH)?
+        let ids = synth_ids()
+        let gr = Graph.open(g, m, ids.len().to_u32() + 8, 8, 1)?
+        defer gr.release()
+        let d = gr.debug_forward(ids)?
+        assert d.layer0.len() == ids.len() * 512
+        assert d.logits.len() == 512
+        assert all_finite(d.layer0) && all_finite(d.logits)
+        assert gr.prefix_len == (ids.len() - 1).to_u32()
+    }
+}
+
+test "greedy decoding on synthetic Glimmer is deterministic" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM_SYNTH)?
+        let ids = synth_ids()
+        let a = greedy(g, m, ids, 8)?
+        let b = greedy(g, m, ids, 8)?
+        assert a.len() == 8 && a == b
+        for t in a { assert !is_eog(m.config, t) }
+    }
+}
+
+test "save_prefix and load_prefix reproduce identical decode tokens" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM_SYNTH)?
+        let ids = synth_ids()
+        let np = ids.len()
+        let dir = std.r#test.TempDir.with_prefix("bcpp-snap")?
+        defer { let _r = try dir.close() }
+        let snap = std.path.join(dir.path(), "prefix.glmkv")
+
+        let gr1 = Graph.open(g, m, 64, 16, 1)?
+        defer gr1.release()
+        gr1.prefill(ids[0..np - 1])?
+        gr1.save_prefix(snap)?
+        let out1: Vec<u32> = []
+        let cur1 = ids[np - 1]
+        for s in 0u32..6 {
+            let t = gr1.decode_step_ex([cur1], [gr1.prefix_len + s], [s + 1], 1, true)?
+            out1.push(t[0])
+            cur1 = t[0]
+        }
+
+        let gr2 = Graph.open(g, m, 64, 16, 1)?
+        defer gr2.release()
+        let plen = gr2.load_prefix(snap)?
+        assert plen == (np - 1).to_u32()
+        let out2: Vec<u32> = []
+        let cur2 = ids[np - 1]
+        for s in 0u32..6 {
+            let t = gr2.decode_step_ex([cur2], [gr2.prefix_len + s], [s + 1], 1, true)?
+            out2.push(t[0])
+            cur2 = t[0]
+        }
+        assert out1 == out2
+    }
+}
+
+test "decode_step rejects an empty tail" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM_SYNTH)?
+        let gr = Graph.open(g, m, 4, 4, 1)?
+        defer gr.release()
+        let r = try { let _x = gr.decode_step([1u32], [0u32], [0u32], 1)?; "none" } catch { GpuError { message } => message }
+        assert r != "none"
+    }
+}
+
+test "Paged Global INT4 KV allocates lazily up to 256K and preserves bit-exact parity across page growth" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM_SYNTH)?
+        // 256K logical capacity boots with only 1 page (4096 tokens) allocated!
+        let gr_paged = Graph.open(g, m, 262144, 16, 1)?
+        defer gr_paged.release()
+        assert gr_paged.cap_p == 262144
+        assert gr_paged.alloc_p_q4 == KV_PAGE_TOKENS
+        let boot_kv = gr_paged.kv_bytes()
+
+        // Prefill 4000 tokens (fits in page 0), then 200 more tokens (crosses 4096 -> grows to 8192).
+        let ids: Vec<u32> = [((i * 17 + 5) % 400 + 4).to_u32() for i in 0u64..4201]
+        gr_paged.prefill(ids[0..4000])?
+        assert gr_paged.alloc_p_q4 == KV_PAGE_TOKENS
+        gr_paged.prefill(ids[4000..4200])?
+        assert gr_paged.alloc_p_q4 == KV_PAGE_TOKENS * 2
+        assert gr_paged.kv_bytes() > boot_kv
+
+        // Decode 6 tokens after page growth and verify bit-exact parity against single-shot 4200 prefill!
+        let out_paged: Vec<u32> = []
+        let cur = ids[4200]
+        for s in 0u32..6 {
+            let t = gr_paged.decode_step_ex([cur], [4200u32 + s], [s + 1], 1, true)?
+            out_paged.push(t[0])
+            cur = t[0]
+        }
+
+        let gr_ref = Graph.open(g, m, 8192, 16, 1)?
+        defer gr_ref.release()
+        gr_ref.ensure_q4_capacity(8192)?
+        gr_ref.prefill(ids[0..4200])?
+        let out_ref: Vec<u32> = []
+        let cur_r = ids[4200]
+        for s in 0u32..6 {
+            let t = gr_ref.decode_step_ex([cur_r], [4200u32 + s], [s + 1], 1, true)?
+            out_ref.push(t[0])
+            cur_r = t[0]
+        }
+        assert out_paged == out_ref
+    }
+}

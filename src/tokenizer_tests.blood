@@ -1,0 +1,43 @@
+namespace bcpp
+
+priv const TOK_SYNTH: str = "tests/synth_glimmer.gguf"
+
+priv fn bytes_eq(got: [u8], want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0u64..got.len() { if got[i] != want[i] { return false } }
+    true
+}
+
+priv fn check_round_trip(tok: Tokenizer, text: str) -> bool {
+    let ids = tok.encode(text, false)
+    let back = tok.decode(ids)
+    bytes_eq(back, std.bytes.of_str(text))
+}
+
+test "reads synthetic glimmer vocabulary and round-trips ASCII and UTF-8" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(TOK_SYNTH)?
+        assert tok.vocab.len() == 512
+        assert check_round_trip(tok, "Hello world! 123")
+        assert check_round_trip(tok, "emoji 🙂 done")
+        assert tok.token_bytes(999999).is_empty()
+    }
+}
+
+test "the stream decoder holds back a split sequence" {
+    let d = Utf8Decoder.new()
+    let smile = std.bytes.of_str("a🙂")
+    assert d.push(smile.view_of()[0..2]) == "a"
+    assert d.push(smile.view_of()[2..4]) == ""
+    assert d.push(smile.view_of()[4..5]) == "🙂"
+    assert d.finish() == ""
+}
+
+test "the stream decoder replaces bad bytes" {
+    let d = Utf8Decoder.new()
+    let bad: Vec<u8> = [104u8, 0xFF, 105]
+    assert d.push(bad) == "h\u{FFFD}i"
+    let cut: Vec<u8> = [0xE6u8, 0x97]
+    assert d.push(cut) == ""
+    assert d.finish() == "\u{FFFD}\u{FFFD}"
+}

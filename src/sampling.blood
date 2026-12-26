@@ -1,0 +1,259 @@
+/// Token sampling: greedy argmax, temperature, top-k, and top-p (nucleus) with SplitMix64 PRNG.
+namespace bcpp
+
+@derive(Copy)
+pub struct SampleParams {
+    pub temperature: f32
+    pub top_p: f32
+    pub top_k: u32
+}
+
+pub fn SampleParams.greedy() -> SampleParams {
+    SampleParams { temperature: 0.0f32, top_p: 1.0f32, top_k: 0u32 }
+}
+
+pub fn SampleParams.default() -> SampleParams {
+    SampleParams { temperature: 0.7f32, top_p: 0.95f32, top_k: 40u32 }
+}
+
+@derive(Copy)
+pub struct Sampler {
+    priv state: u64
+}
+
+pub fn Sampler.new(seed: u64) -> Sampler {
+    let s = if seed == 0 { 0x9E3779B97F4A7C15u64 } else { seed }
+    Sampler { state: s }
+}
+
+pub fn Sampler.from_os() -> Sampler needs { std.sys.Random } {
+    let seed = try {
+        let bs = std.sys.Random.bytes(8)?
+        std.bytes.load_u64_le(bs, 0)
+    } catch {
+        std.os.Errno { .. } => 0xD1B54A32D192ED03u64
+    }
+    Sampler.new(seed)
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut s: u64) -> u64 {
+    s = s + 0x9E3779B97F4A7C15u64
+    let z = s
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+pub fn Sampler.next_u64(mut sm: Sampler) -> u64 {
+    let s = sm.state
+    let r = splitmix64(mut s)
+    sm.state = s
+    r
+}
+
+/// Uniform float in [0, 1).
+pub fn Sampler.next_f32(mut sm: Sampler) -> f32 {
+    let u = sm.next_u64() >> 40
+    u.to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+@derive(Copy)
+priv struct Cand {
+    id: u32
+    val: f32
+}
+
+@derive(Copy)
+pub struct CandProb {
+    pub id: u32
+    pub prob: f32
+}
+
+/// Computes the exact filtered, normalized target probability distribution (top-K, temperature, top-P).
+pub fn target_dist(logits: [f32], p: SampleParams) -> Vec<CandProb> {
+    let n = logits.len()
+    if n == 0 { return [] }
+    let k: u64 = if p.top_k == 0 || p.top_k > 256 { 256u64 } else { p.top_k.to_u64() }
+    if k > n { k = n }
+
+    let top: Vec<Cand> = Vec.with_capacity(k + 1)
+    let min_v = std.f32.from_bits(0xFF800000u32)
+    for i in 0u64..n {
+        let v = logits[i]
+        if top.len() < k || v > min_v {
+            let pos = top.len()
+            top.push(Cand { id: i.to_u32(), val: v })
+            while pos > 0 && top[pos].val > top[pos - 1].val {
+                let tmp = top[pos - 1]
+                top[pos - 1] = top[pos]
+                top[pos] = tmp
+                pos -= 1
+            }
+            if top.len() > k {
+                let _dropped = top.pop() catch { NotFound { .. } => Cand { id: 0, val: 0.0f32 } }
+            }
+            min_v = top[top.len() - 1].val
+        }
+    }
+
+    let inv_t = 1.0f32 / p.temperature
+    let max_v = top[0].val
+    let probs: Vec<f32> = Vec.with_capacity(top.len())
+    let sum: f32 = 0.0f32
+    for c in top {
+        let w = std.f32.exp((c.val - max_v) * inv_t)
+        probs.push(w)
+        sum += w
+    }
+    if sum <= 0.0f32 { return [CandProb { id: top[0].id, prob: 1.0f32 }] }
+
+    let cutoff = if p.top_p > 0.0f32 && p.top_p < 1.0f32 { p.top_p * sum } else { sum }
+    let kept_sum: f32 = 0.0f32
+    let kept_n: u64 = 0
+    for i in 0u64..probs.len() {
+        kept_sum += probs[i]
+        kept_n = i + 1
+        if kept_sum >= cutoff { break }
+    }
+    let out: Vec<CandProb> = Vec.with_capacity(kept_n)
+    for i in 0u64..kept_n {
+        out.push(CandProb { id: top[i].id, prob: probs[i] / kept_sum })
+    }
+    out
+}
+
+/// Lossless speculative rejection sampling: accepts `draft_tok` with probability `min(1, p(d)/q(d))`,
+/// otherwise draws from the normalized residual `max(0, p(x) - q(x))`.
+pub fn Sampler.speculative_verify(mut sm: Sampler, draft_tok: u32, q_prob: f32, q_ids: [u32], q_probs: [f32], target_logits: [f32], p: SampleParams) -> (bool, u32) {
+    let dist = target_dist(target_logits, p)
+    if dist.is_empty() { return (false, 0u32) }
+    let p_tok: f32 = 0.0f32
+    for c in dist {
+        if c.id == draft_tok {
+            p_tok = c.prob
+            break
+        }
+    }
+    if q_prob <= 0.0f32 {
+        if p_tok > 0.0f32 { return (true, draft_tok) }
+    } else if p_tok >= q_prob || sm.next_f32() * q_prob < p_tok {
+        return (true, draft_tok)
+    }
+
+    // Rejected: sample from residual max(0, p(x) - q(x)).
+    let res: Vec<f32> = Vec.with_capacity(dist.len())
+    let res_sum: f32 = 0.0f32
+    for c in dist {
+        let qv: f32 = 0.0f32
+        for j in 0u64..q_ids.len() {
+            if q_ids[j] == c.id {
+                qv = q_probs[j]
+                break
+            }
+        }
+        let d = c.prob - qv
+        let r = if d > 0.0f32 { d } else { 0.0f32 }
+        res.push(r)
+        res_sum += r
+    }
+    if res_sum <= 0.0f32 {
+        return (false, dist[0].id)
+    }
+    let draw = sm.next_f32() * res_sum
+    let acc: f32 = 0.0f32
+    for i in 0u64..dist.len() {
+        acc += res[i]
+        if acc >= draw { return (false, dist[i].id) }
+    }
+    (false, dist[dist.len() - 1].id)
+}
+
+/// Samples one token ID from `logits`. When `p.temperature <= 0` or `p.top_k == 1`, returns exact argmax.
+pub fn Sampler.sample(mut sm: Sampler, logits: [f32], p: SampleParams) -> u32 {
+    let n = logits.len()
+    if n == 0 { return 0 }
+    if p.temperature <= 0.0f32 || p.top_k == 1 {
+        let best_id: u32 = 0
+        let best_v = logits[0]
+        for i in 1u64..n {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_id = i.to_u32()
+            }
+        }
+        return best_id
+    }
+
+    // Keep top-K candidates in a small sorted buffer (capped at 256 for fast 202k-vocab sampling).
+    let k: u64 = if p.top_k == 0 || p.top_k > 256 { 256u64 } else { p.top_k.to_u64() }
+    if k > n { k = n }
+
+    let top: Vec<Cand> = Vec.with_capacity(k + 1)
+    let min_v = std.f32.from_bits(0xFF800000u32)
+    for i in 0u64..n {
+        let v = logits[i]
+        if top.len() < k || v > min_v {
+            // Insert descending by val (ties toward lower id).
+            let pos = top.len()
+            top.push(Cand { id: i.to_u32(), val: v })
+            while pos > 0 && top[pos].val > top[pos - 1].val {
+                let tmp = top[pos - 1]
+                top[pos - 1] = top[pos]
+                top[pos] = tmp
+                pos -= 1
+            }
+            if top.len() > k {
+                let _dropped = top.pop() catch { NotFound { .. } => Cand { id: 0, val: 0.0f32 } }
+            }
+            min_v = top[top.len() - 1].val
+        }
+    }
+
+    let inv_t = 1.0f32 / p.temperature
+    let max_v = top[0].val
+    let probs: Vec<f32> = Vec.with_capacity(top.len())
+    let sum: f32 = 0.0f32
+    for c in top {
+        let w = std.f32.exp((c.val - max_v) * inv_t)
+        probs.push(w)
+        sum += w
+    }
+    if sum <= 0.0f32 { return top[0].id }
+
+    // Apply top_p nucleus cutoff.
+    let cutoff = if p.top_p > 0.0f32 && p.top_p < 1.0f32 { p.top_p * sum } else { sum }
+    let kept_sum: f32 = 0.0f32
+    let kept_n: u64 = 0
+    for i in 0u64..probs.len() {
+        kept_sum += probs[i]
+        kept_n = i + 1
+        if kept_sum >= cutoff { break }
+    }
+
+    let r = sm.next_f32() * kept_sum
+    let acc: f32 = 0.0f32
+    for i in 0u64..kept_n {
+        acc += probs[i]
+        if acc >= r { return top[i].id }
+    }
+    top[kept_n - 1].id
+}
+
+test "Sampler greedy returns exact argmax and ties toward lower ID" {
+    let sm = Sampler.new(42)
+    assert sm.sample([1.0f32, 3.5f32, 3.5f32, 2.0f32], SampleParams.greedy()) == 1
+    assert sm.sample([-5.0f32, -1.0f32, -2.0f32], SampleParams.greedy()) == 1
+}
+
+test "Sampler with temperature and top_p is deterministic for a fixed seed" {
+    let s1 = Sampler.new(12345)
+    let s2 = Sampler.new(12345)
+    let logits = [1.0f32, 2.0f32, 2.5f32, 2.4f32, 0.1f32]
+    let p = SampleParams { temperature: 0.8f32, top_p: 0.9f32, top_k: 4 }
+    for _i in 0u32..16 {
+        let a = s1.sample(logits, p)
+        let b = s2.sample(logits, p)
+        assert a == b && a < 5
+    }
+}

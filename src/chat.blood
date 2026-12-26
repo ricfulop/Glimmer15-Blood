@@ -1,0 +1,593 @@
+/// Muse Glimmer 1.5 chat template renderer (`reasoning_effort`, tools, multimodal `<|patch|>`)
+/// and streaming/batch `<atem:function_calls>` + recipient (`to=self`/`to=user`/`to=<tool>`) parser.
+namespace bcpp
+
+/// One piece of a rendered multimodal chat prompt.
+pub enum PromptPart {
+    Text { text: str },
+    ImageBase64 { b64: str },
+    ImageFile { path: str },
+}
+
+pub struct ChatPrompt {
+    pub parts: Vec<PromptPart>
+}
+
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+/// Incremental deltas emitted by `AssistantParser.push_token`.
+pub struct ParseDelta {
+    pub reasoning: str
+    pub content: str
+}
+
+/// Neutralises control tokens in caller-supplied text (matches `esc()` in chat_template.jinja).
+priv fn esc_text(s: str) -> str {
+    s.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+}
+
+priv fn esc_header(s: str) -> str {
+    esc_text(s).replace("\r", " ").replace("\n", " ")
+}
+
+priv fn esc_attr(s: str) -> str {
+    esc_header(s)
+        .replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+}
+
+priv fn reasoning_strength_num(effort: str) -> str {
+    if effort == "low" { "8" } else if effort == "medium" { "32" } else if effort == "high" { "256" } else { "512" }
+}
+
+/// Strips a `data:image/...;base64,` prefix if present, returning `(is_data_uri, payload)`.
+priv fn parse_image_url(url: str) -> PromptPart {
+    if url.starts_with("data:") {
+        let comma = url.find(",") catch { NotFound { .. } => 0u64 }
+        if comma > 0 && comma + 1 < url.len() {
+            return PromptPart.ImageBase64 { b64: url[comma + 1..url.len()].clone() }
+        }
+    }
+    if url.starts_with("file://") {
+        return PromptPart.ImageFile { path: url[7..url.len()].clone() }
+    }
+    PromptPart.ImageFile { path: url.clone() }
+}
+
+priv fn push_text_part(mut parts: Vec<PromptPart>, s: str) {
+    if s.is_empty() { return }
+    parts.push(PromptPart.Text { text: s.clone() })
+}
+
+/// Appends content (string or OpenAI multimodal array) into `parts`, emitting Image parts inline.
+priv fn append_content_parts(v: view std.json.Value, mut parts: Vec<PromptPart>) {
+    if v.as_str() is .Some(s) {
+        push_text_part(mut parts, esc_text(s))
+        return
+    }
+    if v.is_array() {
+        for i in 0u64..v.len() {
+            let .Some(item) = v.at_view(i) else { continue }
+            let ty = if item.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+            if ty == "text" || ty == "input_text" || ty == "output_text" {
+                let txt = if item.get_view("text") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                push_text_part(mut parts, esc_text(txt))
+            } else if ty == "image_url" || ty == "image" || ty == "input_image" {
+                let url: str = ""
+                if item.get_view("image_url") is .Some(iu) {
+                    if iu.as_str() is .Some(us) {
+                        url = us
+                    } else if iu.get_view("url") is .Some(uv) {
+                        url = uv.as_str() ?? ""
+                    }
+                } else if item.get_view("url") is .Some(uv) {
+                    url = uv.as_str() ?? ""
+                }
+                if !url.is_empty() {
+                    parts.push(parse_image_url(url))
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_plain_text(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return esc_text(s) }
+    let out: str = ""
+    if v.is_array() {
+        for i in 0u64..v.len() {
+            let .Some(item) = v.at_view(i) else { continue }
+            let ty = if item.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+            if ty == "text" || ty == "input_text" || ty == "output_text" {
+                let txt = if item.get_view("text") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                out.push(esc_text(txt))
+            }
+        }
+    }
+    out
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+/// Renders one function definition line matching `fn_line()` in chat_template.jinja.
+priv fn render_fn_line(name: str, fn_v: view std.json.Value) -> str {
+    let desc = if fn_v.get_view("description") is .Some(dv) { dv.as_str() ?? "" } else { "" }
+    let params_str: str = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+    if fn_v.get_view("parameters") is .Some(pv) {
+        if pv.is_object() && pv.len() > 0 {
+            let enc = pv.encode()
+            if pv.get_view("additionalProperties") is .None && enc.ends_with("}") {
+                let s = enc[0..enc.len() - 1].clone()
+                s.push(", \"additionalProperties\": false}")
+                params_str = s
+            } else {
+                params_str = enc
+            }
+        }
+    }
+    "\n{\"name\": ${esc_text(json_escape_str(name))}, \"description\": ${esc_text(json_escape_str(desc))}, \"parameters\": ${esc_text(params_str)}}"
+}
+
+priv fn render_tool_defs(tools: view std.json.Value) -> str {
+    let s: str = ""
+    s.push("In this environment you have access to a set of tools you can use to answer the user's question.\n\n")
+    s.push("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n")
+    s.push("<atem:function_calls>\n<atem:invoke name=\"$$FUNCTION_NAME\">\n<atem:parameter name=\"$$PARAMETER_NAME\">$$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n")
+    s.push("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n")
+    s.push("Here are the functions available in JSONSchema format:\n")
+    s.push("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas")
+    for i in 0u64..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { continue }
+        let fn_v = tool.get_view("function") ?? tool
+        let name = if fn_v.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+        if !name.is_empty() {
+            s.push(render_fn_line(name, fn_v))
+        }
+    }
+    s.push("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n")
+    s.push("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n")
+    s.push("to=example_tool_name_1.example_function_name_1\n\n")
+    s.push("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n")
+    s.push("<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n")
+    s.push("</atem:invoke>\n</atem:function_calls>\n\n")
+    s.push("to=example_tool_name_2.example_function_name_2\n\n")
+    s.push("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n")
+    s.push("<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n")
+    s.push("<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n")
+    s.push("</atem:invoke>\n</atem:function_calls>\n\n")
+    s.push("Tool Use Constraints:\n")
+    s.push("You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.")
+    s
+}
+
+priv fn render_valid_recipients(first_tool: str) -> str {
+    let s: str = "Use the appropriate recipient for each message:\n\n"
+    s.push("- \"self\": private reasoning and tool planning.\n")
+    s.push("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
+    if !first_tool.is_empty() {
+        s.push("- \"tool\" or \"[tool name]\": the name of the tool to call.\n")
+    }
+    s.push("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n")
+    if !first_tool.is_empty() {
+        s.push("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., ${esc_header(first_tool)})\", \"user\".")
+    } else {
+        s.push("# Valid recipients: \"self\", \"commentary\", \"user\".")
+    }
+    s
+}
+
+/// Renders an OpenAI chat completions request (`messages`, optional `tools`, `reasoning_effort`)
+/// into Muse Glimmer 1.5 prompt segments (text + inline images).
+pub fn render_chat_prompt(messages: view std.json.Value, tools: Option<view std.json.Value>, reasoning_effort: str) -> ChatPrompt {
+    let parts: Vec<PromptPart> = []
+    let n_msgs = if messages.is_array() { messages.len() } else { 0u64 }
+    let start_idx: u64 = 0
+    let sys_inst: str = ""
+    if n_msgs > 0 {
+        if messages.at_view(0) is .Some(m0) {
+            let role0 = if m0.get_view("role") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+            if role0 == "system" || role0 == "developer" {
+                if m0.get_view("content") is .Some(cv) {
+                    sys_inst = extract_plain_text(cv)
+                        .replace("Reasoning effort", "Reasoning strength")
+                        .replace("Reasoning Effort", "Reasoning Strength")
+                        .replace("reasoning effort", "reasoning strength")
+                        .replace("REASONING EFFORT", "REASONING STRENGTH")
+                }
+                start_idx = 1
+            }
+        }
+    }
+
+    let first_tool: str = ""
+    let has_tools = false
+    if tools is .Some(tv) {
+        if tv.is_array() && tv.len() > 0 {
+            has_tools = true
+            if tv.at_view(0) is .Some(t0) {
+                let fn_v = t0.get_view("function") ?? t0
+                if fn_v.get_view("name") is .Some(nv) { first_tool = nv.as_str() ?? "" }
+            }
+        }
+    }
+
+    let sys: str = "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28."
+    if !sys_inst.is_empty() {
+        sys.push("\n\n")
+        sys.push(sys_inst)
+    }
+    if has_tools {
+        if tools is .Some(tv) {
+            sys.push("\n\n")
+            sys.push(render_tool_defs(tv))
+        }
+    }
+    let effort = if reasoning_effort.is_empty() { "xhigh" } else { reasoning_effort }
+    sys.push("\n\nReasoning strength: ${reasoning_strength_num(effort)}.")
+    sys.push("\n\n")
+    sys.push(render_valid_recipients(first_tool))
+    sys.push("<|eot|>")
+    push_text_part(mut parts, sys)
+
+    for i in start_idx..n_msgs {
+        let .Some(m) = messages.at_view(i) else { continue }
+        let role = if m.get_view("role") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+        if role == "system" || role == "developer" {
+            push_text_part(mut parts, "<|start|>$role<|message|>")
+            if m.get_view("content") is .Some(cv) { append_content_parts(cv, mut parts) }
+            push_text_part(mut parts, "<|eot|>")
+        } else if role == "user" {
+            push_text_part(mut parts, "<|start|>user<|message|>")
+            if m.get_view("content") is .Some(cv) { append_content_parts(cv, mut parts) }
+            push_text_part(mut parts, "<|eot|>")
+        } else if role == "tool" {
+            let tname = if m.get_view("name") is .Some(nv) { nv.as_str() ?? "tool" } else { "tool" }
+            push_text_part(mut parts, "<|start|>tool ${esc_header(tname)}<|message|><tool_output name=\"${esc_attr(tname)}\">\n")
+            if m.get_view("content") is .Some(cv) { append_content_parts(cv, mut parts) }
+            push_text_part(mut parts, "\n</tool_output><|eot|>")
+        } else if role == "assistant" {
+            if m.get_view("reasoning_content") is .Some(rcv) {
+                let rc = rcv.as_str() ?? ""
+                if !rc.is_empty() {
+                    push_text_part(mut parts, "<|start|>assistant to=self<|message|>${esc_text(rc)}<|eom|>")
+                }
+            }
+            let body = if m.get_view("content") is .Some(cv) { extract_plain_text(cv) } else { "" }
+            let has_tc = if m.get_view("tool_calls") is .Some(tcv) { tcv.is_array() && tcv.len() > 0 } else { false }
+            if has_tc {
+                if !body.is_empty() {
+                    push_text_part(mut parts, "<|start|>assistant to=commentary<|message|>$body<|eom|>")
+                }
+                if m.get_view("tool_calls") is .Some(tcv) {
+                    for ti in 0u64..tcv.len() {
+                        let .Some(tc) = tcv.at_view(ti) else { continue }
+                        let fn_v = tc.get_view("function") ?? tc
+                        let fname = if fn_v.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                        let args_s = if fn_v.get_view("arguments") is .Some(av) {
+                            av.as_str() ?? av.encode()
+                        } else { "{}" }
+                        let atem = render_atem_from_json(fname, args_s)
+                        let end_t = if ti + 1 == tcv.len() { "<|eot|>" } else { "<|eom|>" }
+                        push_text_part(mut parts, "<|start|>assistant to=${esc_header(fname)}<|message|>$atem$end_t")
+                    }
+                }
+            } else {
+                push_text_part(mut parts, "<|start|>assistant to=user<|message|>$body<|eot|>")
+            }
+        }
+    }
+
+    push_text_part(mut parts, "<|start|>assistant")
+    ChatPrompt { parts: parts }
+}
+
+priv fn render_atem_from_json(name: str, args_json: str) -> str {
+    let s: str = "<atem:function_calls>\n<atem:invoke name=\"${esc_attr(name)}\">\n"
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(args_json)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(v) {
+        if v is std.json.Value.Object { keys, values } {
+            for i in 0u64..keys.len() {
+                s.push("<atem:parameter name=\"${esc_attr(keys[i])}\">")
+                let val_s = match values[i] {
+                    std.json.Value.Str { value } => esc_text(value)
+                    _ => esc_text(values[i].encode())
+                }
+                s.push(val_s)
+                s.push("</atem:parameter>\n")
+            }
+        }
+    }
+    s.push("</atem:invoke>\n</atem:function_calls>")
+    s
+}
+
+/// Extracts an XML-ish attribute value for `name="..."` or `name=...` starting at `from`,
+/// returning `(value, next_pos_after_value)` or `("", text.len())`.
+priv fn parse_name_attr(text: str, from: u64) -> (str, u64) {
+    let tag_end = text.find_from(">", from) catch { NotFound { .. } => return ("", text.len()) }
+    let key = text.find_from("name=", from) catch { NotFound { .. } => return ("", text.len()) }
+    if key >= tag_end { return ("", text.len()) }
+    let v0 = key + 5
+    if v0 >= tag_end { return ("", text.len()) }
+    let b = std.bytes.of_str(text)
+    if b[v0] == '"' || b[v0] == '\'' {
+        let q = if b[v0] == '"' { "\"" } else { "'" }
+        let v1 = text.find_from(q, v0 + 1) catch { NotFound { .. } => tag_end }
+        let end = if v1 < tag_end { v1 } else { tag_end }
+        return (text[v0 + 1..end].clone(), end + 1)
+    }
+    // Unquoted attribute value: ends at whitespace or '>'
+    let end = v0
+    while end < tag_end && b[end] != ' ' && b[end] != '\t' && b[end] != '\n' && b[end] != '\r' && b[end] != '/' {
+        end += 1
+    }
+    (text[v0..end].clone(), end)
+}
+
+/// Parses `<atem:parameter name=...>` or `<parameter name=...>` pairs inside `body` into a JSON object string.
+priv fn parse_params_to_json(body: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let ppos: u64 = 0
+    while ppos < body.len() {
+        let ap = body.find_from("<atem:parameter ", ppos) catch { NotFound { .. } => body.len() }
+        let pp = body.find_from("<parameter ", ppos) catch { NotFound { .. } => body.len() }
+        let p_is_atem = ap <= pp
+        let p_start = if p_is_atem { ap } else { pp }
+        if p_start >= body.len() { break }
+        let p_close = if p_is_atem { "</atem:parameter>" } else { "</parameter>" }
+        let (pname, p_after) = parse_name_attr(body, p_start)
+        if pname.is_empty() { break }
+        let pt_end = body.find_from(">", p_after) catch { NotFound { .. } => break }
+        let pv0 = pt_end + 1
+        let pv1 = body.find_from(p_close, pv0) catch { NotFound { .. } => body.len() }
+        let pval = body[pv0..pv1].clone()
+        let trimmed = pval.trim()
+        if (trimmed.starts_with("{") && trimmed.ends_with("}")) || (trimmed.starts_with("[") && trimmed.ends_with("]")) {
+            let raw_ok = try {
+                let _parsed = std.json.Value.parse(trimmed)?
+                w.field_raw(pname, trimmed)?
+                true
+            } catch { std.json.Bad { .. } => false }
+            if !raw_ok { w.field_str(pname, pval) }
+        } else {
+            w.field_str(pname, pval)
+        }
+        ppos = if pv1 + p_close.len() <= body.len() { pv1 + p_close.len() } else { body.len() }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Parses `<atem:function_calls>` (`<atem:invoke>`/`<atem:parameter>`) AND native Glimmer
+/// `<function name=...><parameter name=...>...</parameter></function>` blocks into OpenAI `ToolCall`s.
+/// If `fallback_name` is non-empty and no `<atem:invoke>`/`<function>` wrapper was emitted
+/// (e.g. `to=ipython<|message|><atem:parameter name="code">...`), uses `fallback_name`.
+pub fn parse_atem_tool_calls_with_recipient(text: str, start_idx: u64, fallback_name: str) -> Vec<ToolCall> {
+    let calls: Vec<ToolCall> = []
+    let pos: u64 = 0
+    let idx = start_idx
+    while pos < text.len() {
+        let atem_pos = text.find_from("<atem:invoke ", pos) catch { NotFound { .. } => text.len() }
+        let fn_pos = text.find_from("<function ", pos) catch { NotFound { .. } => text.len() }
+        let is_atem = atem_pos <= fn_pos
+        let inv_start = if is_atem { atem_pos } else { fn_pos }
+        if inv_start >= text.len() { break }
+        let close_tag = if is_atem { "</atem:invoke>" } else { "</function>" }
+        let (fn_name, after_name) = parse_name_attr(text, inv_start)
+        if fn_name.is_empty() { break }
+        let tag_end = text.find_from(">", after_name) catch { NotFound { .. } => break }
+        let body_start = tag_end + 1
+        let inv_end = text.find_from(close_tag, body_start) catch { NotFound { .. } => text.len() }
+        let body = text[body_start..inv_end].clone()
+        let args_json = parse_params_to_json(body)
+        calls.push(ToolCall { id: "call_$idx", name: fn_name, arguments: args_json })
+        idx += 1
+        pos = if inv_end + close_tag.len() <= text.len() { inv_end + close_tag.len() } else { text.len() }
+    }
+    if calls.is_empty() && !fallback_name.is_empty() {
+        if text.contains("<atem:parameter ") || text.contains("<parameter ") {
+            let args_json = parse_params_to_json(text)
+            calls.push(ToolCall { id: "call_$idx", name: fallback_name.clone(), arguments: args_json })
+        } else {
+            let trimmed = text.trim()
+            if trimmed.starts_with("{") && trimmed.ends_with("}") {
+                calls.push(ToolCall { id: "call_$idx", name: fallback_name.clone(), arguments: trimmed })
+            }
+        }
+    }
+    calls
+}
+
+pub fn parse_atem_tool_calls(text: str, start_idx: u64) -> Vec<ToolCall> {
+    parse_atem_tool_calls_with_recipient(text, start_idx, "")
+}
+
+/// Streaming parser for Muse Glimmer 1.5's recipient-routed assistant output:
+/// ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...<|eot|>`
+pub struct AssistantParser {
+    /// 0 = reading header (`to=...`), 1 = body (`self`), 2 = body (`user`/`commentary`), 3 = body (`tool`)
+    priv mode: u32
+    priv header_buf: str
+    priv tool_recipient: str
+    priv tool_buf: str
+    priv dec: Utf8Decoder
+    pub reasoning: str
+    pub content: str
+    pub tool_calls: Vec<ToolCall>
+}
+
+pub fn AssistantParser.new() -> AssistantParser {
+    AssistantParser {
+        mode: 0,
+        header_buf: "",
+        tool_recipient: "",
+        tool_buf: "",
+        dec: Utf8Decoder.new(),
+        reasoning: "",
+        content: "",
+        tool_calls: [],
+    }
+}
+
+priv fn AssistantParser.flush_tool(mut p: AssistantParser) {
+    if p.tool_buf.is_empty() { return }
+    let parsed = parse_atem_tool_calls_with_recipient(p.tool_buf, p.tool_calls.len(), p.tool_recipient)
+    for tc in parsed {
+        p.tool_calls.push(ToolCall { id: tc.id.clone(), name: tc.name.clone(), arguments: tc.arguments.clone() })
+    }
+    p.tool_buf = ""
+    p.tool_recipient = ""
+}
+
+/// Feeds one generated token ID (and its raw bytes) into the parser, returning any streaming text deltas.
+pub fn AssistantParser.push_token(mut p: AssistantParser, tok_id: u32, raw_bytes: [u8], c: Config) -> ParseDelta {
+    let r_delta: str = ""
+    let c_delta: str = ""
+
+    // <|message|> (200023): finish recipient header and enter body mode.
+    if tok_id == 200023u32 {
+        let hdr = p.header_buf.trim()
+        p.header_buf = ""
+        let rec: str = "user"
+        let pos = hdr.find("to=") catch { NotFound { .. } => hdr.len() }
+        if pos < hdr.len() {
+            rec = hdr[pos + 3..hdr.len()].trim()
+        }
+        if rec == "self" {
+            p.mode = 1
+        } else if rec == "user" || rec == "commentary" {
+            p.mode = 2
+        } else {
+            p.mode = 3
+            p.tool_recipient = rec
+        }
+        return ParseDelta { reasoning: "", content: "" }
+    }
+
+    // <|eom|> (200007) or <|start|> (200022): flush current sub-message and return to header mode.
+    if tok_id == c.eom || tok_id == 200022u32 {
+        let rem = p.dec.finish()
+        if !rem.is_empty() {
+            if p.mode == 1 { p.reasoning.push(rem); r_delta.push(rem) }
+            else if p.mode == 2 { p.content.push(rem); c_delta.push(rem) }
+            else if p.mode == 3 { p.tool_buf.push(rem) }
+        }
+        if p.mode == 3 { p.flush_tool() }
+        p.mode = 0
+        p.header_buf = ""
+        return ParseDelta { reasoning: r_delta, content: c_delta }
+    }
+
+    // <|eot|> / <|eos|>: finalize everything.
+    if is_eog(c, tok_id) {
+        let rem = p.dec.finish()
+        if !rem.is_empty() {
+            if p.mode == 1 { p.reasoning.push(rem); r_delta.push(rem) }
+            else if p.mode == 2 { p.content.push(rem); c_delta.push(rem) }
+            else if p.mode == 3 { p.tool_buf.push(rem) }
+        }
+        if p.mode == 3 { p.flush_tool() }
+        return ParseDelta { reasoning: r_delta, content: c_delta }
+    }
+
+    let piece = p.dec.push(raw_bytes)
+    if piece.is_empty() { return ParseDelta { reasoning: "", content: "" } }
+    if p.mode == 0 {
+        p.header_buf.push(piece)
+        // Fallback if model does not emit special tokens (e.g. synthetic test model): treat as content once > 48 bytes.
+        if p.header_buf.len() > 48 && !p.header_buf.contains("to=") {
+            let fb = p.header_buf.clone()
+            p.header_buf = ""
+            p.mode = 2
+            p.content.push(fb)
+            c_delta.push(fb)
+        }
+    } else if p.mode == 1 {
+        p.reasoning.push(piece)
+        r_delta.push(piece)
+    } else if p.mode == 2 {
+        p.content.push(piece)
+        c_delta.push(piece)
+    } else if p.mode == 3 {
+        p.tool_buf.push(piece)
+    }
+    ParseDelta { reasoning: r_delta, content: c_delta }
+}
+
+pub fn AssistantParser.finish(mut p: AssistantParser) -> ParseDelta {
+    let r_delta: str = ""
+    let c_delta: str = ""
+    let rem = p.dec.finish()
+    if !rem.is_empty() {
+        if p.mode == 1 { p.reasoning.push(rem); r_delta.push(rem) }
+        else if p.mode == 2 { p.content.push(rem); c_delta.push(rem) }
+        else if p.mode == 3 { p.tool_buf.push(rem) }
+    }
+    if p.mode == 0 && !p.header_buf.is_empty() && !p.header_buf.contains("to=") {
+        let fb = p.header_buf.clone()
+        p.content.push(fb)
+        c_delta.push(fb)
+        p.header_buf = ""
+    }
+    if p.mode == 3 { p.flush_tool() }
+    // Also catch any inline <atem:function_calls> or <function ...> emitted inside user/commentary content.
+    if p.tool_calls.is_empty() && (p.content.contains("<atem:invoke ") || p.content.contains("<function ")) {
+        let extra = parse_atem_tool_calls(p.content, 0)
+        for tc in extra {
+            p.tool_calls.push(ToolCall { id: tc.id.clone(), name: tc.name.clone(), arguments: tc.arguments.clone() })
+        }
+    }
+    ParseDelta { reasoning: r_delta, content: c_delta }
+}
+
+test "parse_atem_tool_calls extracts both atem and native function blocks" {
+    let raw = "<atem:function_calls>\n<atem:invoke name=\"ipython\">\n<atem:parameter name=\"code\">sum(i*i for i in range(1, 21))</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    let calls = parse_atem_tool_calls(raw, 0)
+    assert calls.len() == 1
+    assert calls[0].name == "ipython"
+    assert calls[0].id == "call_0"
+    let v = std.json.Value.parse(calls[0].arguments)?
+    assert (v.get_view("code") ?? v).as_str() == .Some("sum(i*i for i in range(1, 21))")
+
+    let raw2 = "<function name=ipython>\n<parameter name=code>sum(i*i for i in range(1, 21))</parameter>\n</function>"
+    let calls2 = parse_atem_tool_calls(raw2, 0)
+    assert calls2.len() == 1
+    assert calls2[0].name == "ipython"
+    let v2 = std.json.Value.parse(calls2[0].arguments)?
+    assert (v2.get_view("code") ?? v2).as_str() == .Some("sum(i*i for i in range(1, 21))")
+
+    let raw3 = "<atem:parameter name=\"code\">sum(i*i for i in range(1, 21))</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    let calls3 = parse_atem_tool_calls_with_recipient(raw3, 0, "ipython")
+    assert calls3.len() == 1
+    assert calls3[0].name == "ipython"
+    let v3 = std.json.Value.parse(calls3[0].arguments)?
+    assert (v3.get_view("code") ?? v3).as_str() == .Some("sum(i*i for i in range(1, 21))")
+}
+
+test "render_chat_prompt maps reasoning_effort and tools cleanly" {
+    let req = std.json.Value.parse("{\"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"ipython\", \"description\": \"Run python\", \"parameters\": {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}}, \"required\": [\"code\"]}}}]}")?
+    let .Some(msgs) = req.get_view("messages") else { assert false; return }
+    let cp = render_chat_prompt(msgs, req.get_view("tools"), "low")
+    let full: str = ""
+    for p in cp.parts {
+        if p is PromptPart.Text { text } { full.push(text) }
+    }
+    assert full.contains("Reasoning strength: 8.")
+    assert full.contains("\"name\": \"ipython\"")
+    assert full.contains("[func_name] (e.g., ipython)")
+    assert full.ends_with("<|start|>assistant")
+}

@@ -1,0 +1,124 @@
+/// Muse Glimmer 1.5 model: config, mapped GGUF buffer, header bytes, and every weight tensor.
+namespace bcpp
+
+@derive(Copy)
+pub struct Config {
+    pub layers: u32
+    pub n_swa_layers: u32
+    pub n_global_layers: u32
+    pub n_embd: u32
+    pub n_ff: u32
+    pub heads: u32
+    pub kv_heads: u32
+    pub head_dim: u32
+    pub n_vocab: u32
+    pub swa_window: u32
+    pub bos: u32
+    pub eos: u32
+    pub eot: u32
+    pub eom: u32
+    pub image_start: u32
+    pub image_end: u32
+    pub patch_tok: u32
+    pub add_bos: bool
+    pub rope_base: f32
+    pub rope_base_swa: f32
+    pub norm_eps: f32
+    pub post_norm_eps: f32
+    pub logit_scale: f32
+    pub logit_softcap: f32
+    pub data_offset: u64
+}
+
+/// The weights of one Muse Glimmer 1.5 transformer block. `off` is an absolute byte offset into the model buffer.
+@derive(Copy)
+pub struct Layer {
+    pub attn_norm: TensorRef
+    pub attn_q: TensorRef
+    pub attn_k: TensorRef
+    pub attn_v: TensorRef
+    pub attn_q_norm: TensorRef
+    pub attn_k_norm: TensorRef
+    pub attn_gate: TensorRef
+    pub attn_output: TensorRef
+    pub post_attention_norm: TensorRef
+    pub ffn_norm: TensorRef
+    pub ffn_gate: TensorRef
+    pub ffn_up: TensorRef
+    pub ffn_down: TensorRef
+    pub post_ffw_norm: TensorRef
+    pub is_swa: bool
+    /// Index within SWA layers (0..n_swa_layers-1) when is_swa, or Global layers (0..n_global_layers-1).
+    pub kv_slot: u32
+}
+
+/// `output` is `token_embd` when the file has no `output.weight`.
+pub struct Weights {
+    pub token_embd: TensorRef
+    pub output_norm: TensorRef
+    pub output: TensorRef
+    pub layers: Vec<Layer>
+}
+
+/// What the header says, before any GPU state. `names[i]` and `refs[i]` follow file order.
+pub struct Meta {
+    pub config: Config
+    pub weights: Weights
+    pub names: Vec<str>
+    pub refs: Vec<TensorRef>
+}
+
+pub struct Model {
+    pub config: Config
+    pub buf: Buf
+    pub file_len: u64
+    /// GGUF header bytes (`head_bytes` long), kept for the tokenizer.
+    pub head: Vec<u8>
+    pub head_bytes: u64
+    pub weights: Weights
+    pub names: Vec<str>
+    pub refs: Vec<TensorRef>
+}
+
+pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    let head = read_head(buf, file_len)?
+    let meta = parse_meta(head, file_len)?
+    let head_bytes = head.len()
+    Model {
+        config: meta.config,
+        buf: buf,
+        file_len: file_len,
+        head: head,
+        head_bytes: head_bytes,
+        weights: meta.weights,
+        names: meta.names,
+        refs: meta.refs,
+    }
+}
+
+/// The text `blood_cpp info` prints. Floats print as their `to_bits()` integers.
+pub fn Model.info_text(m: Model) -> str {
+    let c = m.config
+    let s: str = ""
+    s.push("arch muse-glimmer\n")
+    s.push("layers ${c.layers} (swa=${c.n_swa_layers}, global=${c.n_global_layers}, window=${c.swa_window})\n")
+    s.push("n_embd ${c.n_embd}\nn_ff ${c.n_ff}\nheads ${c.heads}\nkv_heads ${c.kv_heads}\n")
+    s.push("head_dim ${c.head_dim}\nn_vocab ${c.n_vocab}\nbos ${c.bos}\neos ${c.eos}\neot ${c.eot}\neom ${c.eom}\n")
+    s.push("rope_base_bits ${c.rope_base.to_bits()}\nrope_base_swa_bits ${c.rope_base_swa.to_bits()}\n")
+    s.push("norm_eps_bits ${c.norm_eps.to_bits()}\npost_norm_eps_bits ${c.post_norm_eps.to_bits()}\n")
+    s.push("logit_scale_bits ${c.logit_scale.to_bits()}\nlogit_softcap_bits ${c.logit_softcap.to_bits()}\n")
+    s.push("data_offset ${c.data_offset}\n")
+    s.push("tensors ${m.refs.len()}\n")
+    for ty in [0u32, 1u32, 2u32, 3u32, 8u32, 10u32, 11u32, 12u32, 13u32, 14u32, 18u32, 20u32, 21u32, 22u32, 23u32, 30u32] {
+        let count: u64 = 0
+        for r in m.refs { if r.ggml_type == ty { count += 1 } }
+        if count > 0 { s.push("type $ty count $count\n") }
+    }
+    for i in 0u64..m.refs.len() {
+        let r = m.refs[i]
+        s.push("tensor ${m.names[i]} ${r.ggml_type} ${r.n_in} ${r.n_out} ${r.row_bytes} ${r.off}\n")
+    }
+    s
+}

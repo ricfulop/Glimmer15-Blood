@@ -1,0 +1,915 @@
+/// On-demand ViT-G/14 Vision Encoder for Muse Glimmer 1.5 (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`).
+///
+/// Lifecycle (zero decode RAM overhead):
+/// 1. Map `mmproj` GGUF (~1.6 GB) and allocate ViT scratch buffers.
+/// 2. Decode image (PNG/JPEG/WebP/HEIC via macOS ImageIO), resize with Lanczos-3, run 50-layer ViT
+///    (2D RoPE, sparse 32x32 window + global attention, LayerNorm, GELU-erf) + 2x2 pixel-shuffle
+///    + 3-layer BF16 MLP projector -> `[n_out, 6656]` float32 vision embeddings.
+/// 3. Immediately unresident and release ALL `mmproj` and ViT Metal buffers via `defer` so GPU
+///    memory drops back to baseline before running the 30B LLM.
+namespace bcpp
+
+/// Encoded vision embeddings plus memory/timing telemetry for auditing zero-leak release.
+pub struct VisionEmbed {
+    pub orig_w: u32
+    pub orig_h: u32
+    pub grid_w: u32
+    pub grid_h: u32
+    pub n_out: u32
+    pub n_embd: u32
+    pub data: Vec<f32>
+    pub encode_ns: u64
+    pub alloc_before: u64
+    pub alloc_peak: u64
+    pub alloc_after: u64
+}
+
+@derive(Copy)
+priv struct VitLayer {
+    ln1_w: TensorRef
+    ln1_b: TensorRef
+    q_w: TensorRef
+    q_b: TensorRef
+    k_w: TensorRef
+    k_b: TensorRef
+    v_w: TensorRef
+    v_b: TensorRef
+    o_w: TensorRef
+    o_b: TensorRef
+    ln2_w: TensorRef
+    ln2_b: TensorRef
+    up_w: TensorRef
+    up_b: TensorRef
+    down_w: TensorRef
+    down_b: TensorRef
+}
+
+priv struct VitMeta {
+    n_layers: u32
+    n_embd: u32
+    n_ff: u32
+    n_heads: u32
+    head_dim: u32
+    patch_size: u32
+    n_merge: u32
+    proj_dim: u32
+    sparse_factor: u32
+    eps: f32
+    rope_theta: f32
+    swap_pos_wh: bool
+    mean: [f32; 3]
+    std_v: [f32; 3]
+    patch_w0: TensorRef
+    patch_w1: TensorRef
+    has_w1: bool
+    pos_embd: TensorRef
+    pos_side: u32
+    pre_ln_w: TensorRef
+    pre_ln_b: TensorRef
+    post_ln_w: TensorRef
+    post_ln_b: TensorRef
+    mm0_w: TensorRef
+    mm1_w: TensorRef
+    mm2_w: TensorRef
+    layers: Vec<VitLayer>
+}
+
+priv const PI_F64: f64 = 3.14159265358979323846
+
+priv fn lanczos3(x: f64) -> f64 {
+    let ax = if x < 0.0 { -x } else { x }
+    if ax < 1.0e-8 { return 1.0 }
+    if ax >= 3.0 { return 0.0 }
+    let px = PI_F64 * ax
+    let px3 = px / 3.0
+    (std.f64.sin(px) / px) * (std.f64.sin(px3) / px3)
+}
+
+/// Exact Muse Glimmer aspect-ratio-preserving grid sizing (`muse_glimmer_grid_size` in llama.cpp).
+pub fn vision_grid_size(img_w: u32, img_h: u32, patch_hw: u32, max_tokens: u32) -> (u32, u32) {
+    let phw = patch_hw.to_f64()
+    let i_nph = img_h.to_f64() / phw
+    let i_npw = img_w.to_f64() / phw
+    let ratio = if i_nph > 0.0 { i_npw / i_nph } else { 1.0 }
+    let max_t = max_tokens.to_f64()
+    if i_nph * i_npw > max_t {
+        i_nph = std.f64.sqrt(max_t / ratio)
+        i_npw = i_nph * ratio
+    }
+    let hs: [i64; 2] = [std.f64.floor(i_nph).to_i64(), std.f64.ceil(i_nph).to_i64()]
+    let ws: [i64; 2] = [std.f64.floor(i_npw).to_i64(), std.f64.ceil(i_npw).to_i64()]
+    let target_ar = img_h.to_f64() / img_w.to_f64()
+    let best_nph: i64 = -1
+    let best_npw: i64 = -1
+    let best_d: f64 = 0.0
+    for a in 0u64..2 {
+        for b in 0u64..2 {
+            let nph = hs[a]
+            let npw = ws[b]
+            if nph < 1 || npw < 1 || nph * npw > max_tokens.to_i64() { continue }
+            let diff = nph.to_f64() / npw.to_f64() - target_ar
+            let d = if diff < 0.0 { -diff } else { diff }
+            let n_tok = nph * npw
+            let best_tok = best_nph * best_npw
+            if best_nph < 0 || d < best_d || (d == best_d && n_tok > best_tok) {
+                best_nph = nph
+                best_npw = npw
+                best_d = d
+            }
+        }
+    }
+    if best_nph < 0 {
+        let rh = std.f64.floor(i_nph + 0.5).to_i64()
+        let rw = std.f64.floor(i_npw + 0.5).to_i64()
+        best_nph = if rh < 1 { 1 } else { rh }
+        best_npw = if rw < 1 { 1 } else { rw }
+    }
+    ((best_npw.to_u32()) * patch_hw, (best_nph.to_u32()) * patch_hw)
+}
+
+/// Separable Lanczos-3 RGB resize from `src_w x src_h` to `dst_w x dst_h`, returning float32 `[0, 1]`.
+priv fn resize_lanczos3_rgb(rgb: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<f32> {
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+
+    // Horizontal pass: [sh, dw, 3]
+    let tmp: Vec<f32> = Vec.filled(sh * dw * 3, 0.0f32)
+    let scale_x = sw.to_f64() / dw.to_f64()
+    let filter_x = if scale_x > 1.0 { scale_x } else { 1.0 }
+    let rad_x = 3.0 * filter_x
+    for dx in 0u64..dw {
+        let cx = (dx.to_f64() + 0.5) * scale_x - 0.5
+        let lo_f = std.f64.ceil(cx - rad_x).to_i64()
+        let hi_f = std.f64.floor(cx + rad_x).to_i64()
+        let lo = if lo_f < 0 { 0i64 } else { lo_f }
+        let hi = if hi_f >= sw.to_i64() { sw.to_i64() - 1 } else { hi_f }
+        let ws: Vec<f64> = []
+        let wsum: f64 = 0.0
+        let sx = lo
+        while sx <= hi {
+            let w = lanczos3((sx.to_f64() - cx) / filter_x)
+            ws.push(w)
+            wsum += w
+            sx += 1
+        }
+        let inv = if wsum != 0.0 { 1.0 / wsum } else { 1.0 }
+        for y in 0u64..sh {
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            let k: u64 = 0
+            let ix = lo
+            while ix <= hi {
+                let wt = ws[k] * inv
+                let off = (y * sw + ix.to_u64()) * 3
+                r += rgb[off].to_f64() * wt
+                g += rgb[off + 1].to_f64() * wt
+                b += rgb[off + 2].to_f64() * wt
+                k += 1
+                ix += 1
+            }
+            let doff = (y * dw + dx) * 3
+            tmp[doff] = r.to_f32()
+            tmp[doff + 1] = g.to_f32()
+            tmp[doff + 2] = b.to_f32()
+        }
+    }
+
+    // Vertical pass: [dh, dw, 3], clamped to [0, 255] then scaled to [0, 1].
+    let out: Vec<f32> = Vec.filled(dh * dw * 3, 0.0f32)
+    let scale_y = sh.to_f64() / dh.to_f64()
+    let filter_y = if scale_y > 1.0 { scale_y } else { 1.0 }
+    let rad_y = 3.0 * filter_y
+    for dy in 0u64..dh {
+        let cy = (dy.to_f64() + 0.5) * scale_y - 0.5
+        let lo_f = std.f64.ceil(cy - rad_y).to_i64()
+        let hi_f = std.f64.floor(cy + rad_y).to_i64()
+        let lo = if lo_f < 0 { 0i64 } else { lo_f }
+        let hi = if hi_f >= sh.to_i64() { sh.to_i64() - 1 } else { hi_f }
+        let ws: Vec<f64> = []
+        let wsum: f64 = 0.0
+        let sy = lo
+        while sy <= hi {
+            let w = lanczos3((sy.to_f64() - cy) / filter_y)
+            ws.push(w)
+            wsum += w
+            sy += 1
+        }
+        let inv = if wsum != 0.0 { 1.0 / wsum } else { 1.0 }
+        for dx in 0u64..dw {
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            let k: u64 = 0
+            let iy = lo
+            while iy <= hi {
+                let wt = ws[k] * inv
+                let off = (iy.to_u64() * dw + dx) * 3
+                r += tmp[off].to_f64() * wt
+                g += tmp[off + 1].to_f64() * wt
+                b += tmp[off + 2].to_f64() * wt
+                k += 1
+                iy += 1
+            }
+            let doff = (dy * dw + dx) * 3
+            let rc = if r < 0.0 { 0.0 } else if r > 255.0 { 255.0 } else { r }
+            let gc = if g < 0.0 { 0.0 } else if g > 255.0 { 255.0 } else { g }
+            let bc = if b < 0.0 { 0.0 } else if b > 255.0 { 255.0 } else { b }
+            out[doff] = (rc / 255.0).to_f32()
+            out[doff + 1] = (gc / 255.0).to_f32()
+            out[doff + 2] = (bc / 255.0).to_f32()
+        }
+    }
+    out
+}
+
+priv fn vit_need_tensor(by_name: Map<str, TensorRef>, name: str) -> TensorRef fails { GpuError } {
+    by_name.lookup(name) ?? fail GpuError { message: "mmproj missing tensor $name" }
+}
+
+priv fn vit_to_ref(t: gguf.TensorInfo, data_offset: u64) -> TensorRef {
+    let n_in = t.dims[0].to_u32()
+    let n_out: u64 = 1
+    for i in 1u64..t.n_dims.to_u64() { n_out *= t.dims[i] }
+    TensorRef {
+        off: data_offset + t.offset,
+        ggml_type: t.elem_type,
+        n_in: n_in,
+        n_out: n_out.to_u32(),
+        row_bytes: (t.byte_len / n_out).to_u32(),
+    }
+}
+
+priv fn parse_vit_meta(head: [u8], file_len: u64) -> VitMeta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() { fail GpuError { message: "invalid mmproj GGUF header: ${std.text.show(info.status)}" } }
+
+    let by_name: Map<str, TensorRef> = Map.new()
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "mmproj tensor name is not UTF-8" } }
+        by_name.insert(name, vit_to_ref(t, info.data_offset))
+    }
+
+    let n_layers = gguf.get_u32(head, "clip.vision.block_count") ?? 50u32
+    let n_embd = gguf.get_u32(head, "clip.vision.embedding_length") ?? 1536u32
+    let n_ff = gguf.get_u32(head, "clip.vision.feed_forward_length") ?? 8960u32
+    let n_heads = gguf.get_u32(head, "clip.vision.attention.head_count") ?? 16u32
+    let patch_size = gguf.get_u32(head, "clip.vision.patch_size") ?? 14u32
+    let n_merge = gguf.get_u32(head, "clip.vision.spatial_merge_size") ?? 2u32
+    let proj_dim = gguf.get_u32(head, "clip.vision.projection_dim") ?? 6656u32
+    let eps = gguf.get_f32(head, "clip.vision.attention.layer_norm_epsilon") ?? 1.0e-5f32
+    let ptype = gguf.get_str(head, "clip.vision.projector_type") ?? "muse-glimmer-1.5"
+    let swap_pos_wh = ptype == "muse-glimmer"
+
+    let mean: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+    let std_v: [f32; 3] = [0.5f32, 0.5f32, 0.5f32]
+    if gguf.get_array_info(head, "clip.vision.image_mean") is .Some(arr) {
+        if arr.count == 3 && arr.data_offset + 12 <= head.len() {
+            for c in 0u64..3 { mean[c] = std.f32.from_bits(std.bytes.load_u32_le(head, arr.data_offset + c * 4)) }
+        }
+    }
+    if gguf.get_array_info(head, "clip.vision.image_std") is .Some(arr) {
+        if arr.count == 3 && arr.data_offset + 12 <= head.len() {
+            for c in 0u64..3 { std_v[c] = std.f32.from_bits(std.bytes.load_u32_le(head, arr.data_offset + c * 4)) }
+        }
+    }
+
+    let patch_w0 = vit_need_tensor(by_name, "v.patch_embd.weight")?
+    let has_w1 = by_name.contains("v.patch_embd.weight.1")
+    let patch_w1 = by_name.lookup("v.patch_embd.weight.1") ?? patch_w0
+    let pos_embd = vit_need_tensor(by_name, "v.position_embd.weight")?
+    let pos_side = std.f64.sqrt(pos_embd.n_out.to_f64()).to_u32()
+
+    let layers: Vec<VitLayer> = []
+    for i in 0u32..n_layers {
+        let p = "v.blk.$i."
+        layers.push(VitLayer {
+            ln1_w: vit_need_tensor(by_name, "${p}ln1.weight")?,
+            ln1_b: vit_need_tensor(by_name, "${p}ln1.bias")?,
+            q_w: vit_need_tensor(by_name, "${p}attn_q.weight")?,
+            q_b: vit_need_tensor(by_name, "${p}attn_q.bias")?,
+            k_w: vit_need_tensor(by_name, "${p}attn_k.weight")?,
+            k_b: vit_need_tensor(by_name, "${p}attn_k.bias")?,
+            v_w: vit_need_tensor(by_name, "${p}attn_v.weight")?,
+            v_b: vit_need_tensor(by_name, "${p}attn_v.bias")?,
+            o_w: vit_need_tensor(by_name, "${p}attn_out.weight")?,
+            o_b: vit_need_tensor(by_name, "${p}attn_out.bias")?,
+            ln2_w: vit_need_tensor(by_name, "${p}ln2.weight")?,
+            ln2_b: vit_need_tensor(by_name, "${p}ln2.bias")?,
+            up_w: vit_need_tensor(by_name, "${p}ffn_up.weight")?,
+            up_b: vit_need_tensor(by_name, "${p}ffn_up.bias")?,
+            down_w: vit_need_tensor(by_name, "${p}ffn_down.weight")?,
+            down_b: vit_need_tensor(by_name, "${p}ffn_down.bias")?,
+        })
+    }
+
+    VitMeta {
+        n_layers: n_layers,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        n_heads: n_heads,
+        head_dim: n_embd / n_heads,
+        patch_size: patch_size,
+        n_merge: n_merge,
+        proj_dim: proj_dim,
+        sparse_factor: 4u32,
+        eps: eps,
+        rope_theta: 10000.0f32,
+        swap_pos_wh: swap_pos_wh,
+        mean: mean,
+        std_v: std_v,
+        patch_w0: patch_w0,
+        patch_w1: patch_w1,
+        has_w1: has_w1,
+        pos_embd: pos_embd,
+        pos_side: pos_side,
+        pre_ln_w: vit_need_tensor(by_name, "v.pre_ln.weight")?,
+        pre_ln_b: vit_need_tensor(by_name, "v.pre_ln.bias")?,
+        post_ln_w: vit_need_tensor(by_name, "v.post_ln.weight")?,
+        post_ln_b: vit_need_tensor(by_name, "v.post_ln.bias")?,
+        mm0_w: vit_need_tensor(by_name, "mm.0.weight")?,
+        mm1_w: vit_need_tensor(by_name, "mm.1.weight")?,
+        mm2_w: vit_need_tensor(by_name, "mm.2.weight")?,
+        layers: layers,
+    }
+}
+
+/// Bilinearly resizes `[pos_side, pos_side, n_embd]` position embeddings to `[dst_h, dst_w, n_embd]`
+/// matching PyTorch / `ggml_interpolate(GGML_SCALE_MODE_BILINEAR)` (`align_corners=False`).
+priv fn bilinear_pos_embd(src: [f32], src_side: u32, dst_w: u32, dst_h: u32, n_embd: u32, swap_wh: bool) -> Vec<u8> {
+    let ss = src_side.to_u64()
+    let ne = n_embd.to_u64()
+    let ow = if swap_wh { dst_h.to_u64() } else { dst_w.to_u64() }
+    let oh = if swap_wh { dst_w.to_u64() } else { dst_h.to_u64() }
+    let n_tok = ow * oh
+    let out: Vec<u8> = Vec.with_capacity(n_tok * ne * 4)
+    for dy in 0u64..oh {
+        let sy_raw = (dy.to_f64() + 0.5) * ss.to_f64() / oh.to_f64() - 0.5
+        let sy = if sy_raw < 0.0 { 0.0 } else if sy_raw > (ss - 1).to_f64() { (ss - 1).to_f64() } else { sy_raw }
+        let y0 = std.f64.floor(sy).to_u64()
+        let y1 = if y0 + 1 < ss { y0 + 1 } else { ss - 1 }
+        let fy = (sy - y0.to_f64()).to_f32()
+        let fy0 = 1.0f32 - fy
+        for dx in 0u64..ow {
+            let sx_raw = (dx.to_f64() + 0.5) * ss.to_f64() / ow.to_f64() - 0.5
+            let sx = if sx_raw < 0.0 { 0.0 } else if sx_raw > (ss - 1).to_f64() { (ss - 1).to_f64() } else { sx_raw }
+            let x0 = std.f64.floor(sx).to_u64()
+            let x1 = if x0 + 1 < ss { x0 + 1 } else { ss - 1 }
+            let fx = (sx - x0.to_f64()).to_f32()
+            let fx0 = 1.0f32 - fx
+            let p00 = (y0 * ss + x0) * ne
+            let p01 = (y0 * ss + x1) * ne
+            let p10 = (y1 * ss + x0) * ne
+            let p11 = (y1 * ss + x1) * ne
+            let w00 = fy0 * fx0
+            let w01 = fy0 * fx
+            let w10 = fy * fx0
+            let w11 = fy * fx
+            for c in 0u64..ne {
+                let v = w00 * src[p00 + c] + w01 * src[p01 + c] + w10 * src[p10 + c] + w11 * src[p11 + c]
+                out.push_u32_le(v.to_bits())
+            }
+        }
+    }
+    out
+}
+
+priv fn u32s_to_bytes(xs: [u32]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(xs.len() * 4)
+    for x in xs { b.push_u32_le(x) }
+    b
+}
+
+/// Encodes raw image file bytes (PNG/JPEG/WebP/HEIC) via on-demand ViT-G/14, releasing ALL
+/// `mmproj` and ViT Metal buffers immediately before returning the `[n_out, 6656]` embeddings.
+pub fn encode_image_bytes(g: Gpu, mmproj_path: str, img_bytes: [u8]) -> VisionEmbed needs { GpuSys } fails { GpuError } {
+    let alloc_before = g.info(2)
+    let t0 = std.perf.now_ns()
+
+    // 1. Decode & resize image on CPU.
+    let img = decode_image_rgb(img_bytes)?
+    let file_len: u64 = 0
+    let wbuf = g.map_file(mmproj_path, mut file_len)?
+    defer wbuf.release()
+
+    let head = read_head(wbuf, file_len)?
+    let vm = parse_vit_meta(head, file_len)?
+    if vm.head_dim != 96 { fail GpuError { message: "vision expects head_dim 96, got ${vm.head_dim}" } }
+
+    let patch_hw = vm.patch_size * vm.n_merge
+    let (tw, th) = vision_grid_size(img.width, img.height, patch_hw, 1024u32)
+    let grid_w = tw / vm.patch_size
+    let grid_h = th / vm.patch_size
+    let n_tok = grid_w * grid_h
+    let n_out = (grid_w / vm.n_merge) * (grid_h / vm.n_merge)
+
+    let resized = resize_lanczos3_rgb(img.rgb, img.width, img.height, tw, th)
+
+    // Pack patches in CHW order [n_tok, 3 * ps * ps] normalized by (x - mean) / std.
+    let ps = vm.patch_size.to_u64()
+    let patch_dim = 3 * ps * ps
+    let patches_bytes: Vec<u8> = Vec.with_capacity(n_tok.to_u64() * patch_dim * 4)
+    for py in 0u64..grid_h.to_u64() {
+        for px in 0u64..grid_w.to_u64() {
+            for c in 0u64..3 {
+                let mn = vm.mean[c]
+                let inv_s = 1.0f32 / vm.std_v[c]
+                for dy in 0u64..ps {
+                    let y = py * ps + dy
+                    for dx in 0u64..ps {
+                        let x = px * ps + dx
+                        let pix = resized[(y * tw.to_u64() + x) * 3 + c]
+                        patches_bytes.push_u32_le(((pix - mn) * inv_s).to_bits())
+                    }
+                }
+            }
+        }
+    }
+
+    // Read raw position_embd [pos_side*pos_side, n_embd] and bilinearly resize to [grid_h, grid_w, n_embd].
+    let pos_raw_n = vm.pos_embd.n_in.to_u64() * vm.pos_embd.n_out.to_u64()
+    let pos_raw_bytes: Vec<u8> = Vec.filled(pos_raw_n * 4, 0u8)
+    wbuf.read(vm.pos_embd.off, mut pos_raw_bytes)?
+    let pos_raw = bytes_f32(pos_raw_bytes)
+    let pos_interp_bytes = bilinear_pos_embd(pos_raw, vm.pos_side, grid_w, grid_h, vm.n_embd, vm.swap_pos_wh)
+
+    // Compute sparse window grouping permutation, inverse permutation, 1-indexed 2D RoPE coords,
+    // per-token window bounds [win_start, win_end), and 2x2 pixel-shuffle gather indices.
+    let win = vm.pos_side
+    let nwin_h = (grid_h + win - 1) / win
+    let nwin_w = (grid_w + win - 1) / win
+    let sp_perm: Vec<u32> = Vec.with_capacity(n_tok.to_u64())
+    let win_start: Vec<u32> = Vec.with_capacity(n_tok.to_u64())
+    let win_end: Vec<u32> = Vec.with_capacity(n_tok.to_u64())
+    for wy in 0u32..nwin_h {
+        for wx in 0u32..nwin_w {
+            let start_i = sp_perm.len().to_u32()
+            for hh in 0u32..win {
+                let gy = wy * win + hh
+                if gy >= grid_h { continue }
+                for ww in 0u32..win {
+                    let gx = wx * win + ww
+                    if gx >= grid_w { continue }
+                    sp_perm.push(gy * grid_w + gx)
+                }
+            }
+            let end_i = sp_perm.len().to_u32()
+            for _k in start_i..end_i {
+                win_start.push(start_i)
+                win_end.push(end_i)
+            }
+        }
+    }
+    let rpos_w: Vec<u32> = Vec.filled(n_tok.to_u64(), 0u32)
+    let rpos_h: Vec<u32> = Vec.filled(n_tok.to_u64(), 0u32)
+    let inv_perm: Vec<u32> = Vec.filled(n_tok.to_u64(), 0u32)
+    for i in 0u64..n_tok.to_u64() {
+        let orig = sp_perm[i]
+        rpos_w[i] = (orig % grid_w) + 1
+        rpos_h[i] = (orig / grid_w) + 1
+        inv_perm[orig.to_u64()] = i.to_u32()
+    }
+    let f = vm.n_merge
+    let ds_perm: Vec<u32> = Vec.with_capacity(n_tok.to_u64())
+    for oy in 0u32..(grid_h / f) {
+        for ox in 0u32..(grid_w / f) {
+            for ry in 0u32..f {
+                for rx in 0u32..f {
+                    ds_perm.push((oy * f + ry) * grid_w + (ox * f + rx))
+                }
+            }
+        }
+    }
+
+    // 2D RoPE inv_freq for half_dim = head_dim / 2 = 48 (24 pairs per axis).
+    let half_pairs = vm.head_dim.to_u64() / 4
+    let inv_f_bytes: Vec<u8> = Vec.with_capacity(half_pairs * 4)
+    let ln_theta = std.f64.ln(vm.rope_theta.to_f64())
+    for i in 0u64..half_pairs {
+        let step = (2 * i).to_f64() / (vm.head_dim / 2).to_f64()
+        inv_f_bytes.push_u32_le(std.f64.exp(-step * ln_theta).to_f32().to_bits())
+    }
+
+    // 2. Open ViT pipelines & allocate scratch Metal buffers (all released via defer!).
+    let s = Shape { rows: 1, heads: vm.n_heads, kv_heads: vm.n_heads, head_dim: vm.head_dim, chunk: 512 }
+    let sc = s.consts()
+    let p_patch = g.pipeline("vit_patch_embed", sc)?
+    let p_gather = g.pipeline("vit_gather_rows", sc)?
+    let p_ln = g.pipeline("vit_layernorm", sc)?
+    let p_bias = g.pipeline("vit_add_bias", sc)?
+    let p_gelu = g.pipeline("vit_gelu_erf", sc)?
+    let p_rope2d = g.pipeline("vit_rope_2d", sc)?
+    let p_attn = g.pipeline("vit_attn_d96", sc)?
+    let p_ps = g.pipeline("vit_pixel_shuffle", sc)?
+    let p_add = g.pipeline("add", sc)?
+    let mm_pre = MatmulPrePipes.open(g, s)?
+    defer {
+        for p in [p_patch, p_gather, p_ln, p_bias, p_gelu, p_rope2d, p_attn, p_ps, p_add] { p.release() }
+        mm_pre.release()
+    }
+
+    let nt = n_tok.to_u64()
+    let ne = vm.n_embd.to_u64()
+    let nf = vm.n_ff.to_u64()
+    let no = n_out.to_u64()
+    let ds2 = (f * f).to_u64()
+    let b_patches = g.buffer(nt * patch_dim * 4)?
+    let b_pos = g.buffer(nt * ne * 4)?
+    let b_sp_perm = g.buffer(nt * 4)?
+    let b_inv_perm = g.buffer(nt * 4)?
+    let b_ds_perm = g.buffer(nt * 4)?
+    let b_pos_w = g.buffer(nt * 4)?
+    let b_pos_h = g.buffer(nt * 4)?
+    let b_win_s = g.buffer(nt * 4)?
+    let b_win_e = g.buffer(nt * 4)?
+    let b_inv_f = g.buffer(half_pairs * 4)?
+    let b_x = g.buffer(nt * ne * 4)?
+    let b_x2 = g.buffer(nt * ne * 4)?
+    let b_xn = g.buffer(nt * ne * 4)?
+    let b_q = g.buffer(nt * ne * 4)?
+    let b_k = g.buffer(nt * ne * 4)?
+    let b_v = g.buffer(nt * ne * 4)?
+    let b_att = g.buffer(nt * ne * 4)?
+    let b_o = g.buffer(nt * ne * 4)?
+    let b_ff = g.buffer(nt * nf * 4)?
+    let b_ps = g.buffer(no * ne * ds2 * 4)?
+    let b_m0 = g.buffer(no * vm.mm0_w.n_out.to_u64() * 4)?
+    let b_m1 = g.buffer(no * vm.mm1_w.n_out.to_u64() * 4)?
+    let b_out = g.buffer(no * vm.proj_dim.to_u64() * 4)?
+
+    defer {
+        for b in [
+            b_patches, b_pos, b_sp_perm, b_inv_perm, b_ds_perm,
+            b_pos_w, b_pos_h, b_win_s, b_win_e, b_inv_f,
+            b_x, b_x2, b_xn, b_q, b_k, b_v, b_att, b_o, b_ff,
+            b_ps, b_m0, b_m1, b_out,
+        ] { b.release() }
+    }
+
+    let res = g.resident([
+        wbuf, b_patches, b_pos, b_sp_perm, b_inv_perm, b_ds_perm,
+        b_pos_w, b_pos_h, b_win_s, b_win_e, b_inv_f,
+        b_x, b_x2, b_xn, b_q, b_k, b_v, b_att, b_o, b_ff,
+        b_ps, b_m0, b_m1, b_out,
+    ])?
+    defer g.unresident(res)
+
+    let alloc_peak = g.info(2)
+
+    b_patches.write(0, patches_bytes)?
+    b_pos.write(0, pos_interp_bytes)?
+    b_sp_perm.write(0, u32s_to_bytes(sp_perm))?
+    b_inv_perm.write(0, u32s_to_bytes(inv_perm))?
+    b_ds_perm.write(0, u32s_to_bytes(ds_perm))?
+    b_pos_w.write(0, u32s_to_bytes(rpos_w))?
+    b_pos_h.write(0, u32s_to_bytes(rpos_h))?
+    b_win_s.write(0, u32s_to_bytes(win_start))?
+    b_win_e.write(0, u32s_to_bytes(win_end))?
+    b_inv_f.write(0, inv_f_bytes)?
+
+    // 3. Encode full 50-layer ViT + pixel-shuffle + 3-layer BF16 MLP projector in one Metal command buffer!
+    let e = g.begin()?
+    // Patch embed + pos_embd -> b_x2
+    e.pipe(p_patch)?
+    e.buf(0, b_patches, 0)?
+    e.buf(1, wbuf, vm.patch_w0.off)?
+    e.buf(2, wbuf, vm.patch_w1.off)?
+    e.buf(3, b_pos, 0)?
+    e.buf(4, b_x2, 0)?
+    e.params(5, [n_tok, vm.n_embd, patch_dim.to_u32(), if vm.has_w1 { 1u32 } else { 0u32 }])?
+    e.dispatch([(vm.n_embd + 63) / 64, n_tok, 1u32], [64u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // Gather into sparse window order: b_x = b_x2[sp_perm]
+    e.pipe(p_gather)?
+    e.buf(0, b_x2, 0)?
+    e.buf(1, b_sp_perm, 0)?
+    e.buf(2, b_x, 0)?
+    e.params(3, [n_tok, vm.n_embd, 0u32, 0u32])?
+    e.dispatch([(vm.n_embd / 4 + 63) / 64, n_tok, 1u32], [64u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // pre_ln -> b_x (via b_xn -> b_x? safe in-place since vit_layernorm reads xr then writes yr after barrier, or write to b_x2 then swap)
+    e.pipe(p_ln)?
+    e.buf(0, b_x, 0)?
+    e.buf(1, wbuf, vm.pre_ln_w.off)?
+    e.buf(2, wbuf, vm.pre_ln_b.off)?
+    e.buf(3, b_x, 0)?
+    e.params(4, [n_tok, vm.n_embd, vm.eps.to_bits(), 0u32])?
+    e.dispatch([n_tok, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    let scale_bits = (1.0f32 / std.f32.sqrt(vm.head_dim.to_f32())).to_bits()
+    let rope_gx = ((vm.n_heads * vm.head_dim / 2) + 63) / 64
+    let ne4_gx = (vm.n_embd / 4 + 63) / 64
+    let nf4_gx = (vm.n_ff / 4 + 63) / 64
+    let ne_add_gx = (n_tok * vm.n_embd / 4 + 255) / 256
+    let nf_gelu_gx = (n_tok * vm.n_ff / 4 + 255) / 256
+
+    for li in 0u64..vm.n_layers.to_u64() {
+        let ly = vm.layers[li]
+        let is_global = (li + 1 == vm.n_layers.to_u64()) || ((li + 1) % vm.sparse_factor.to_u64() == 0)
+        // ln1
+        e.pipe(p_ln)?
+        e.buf(0, b_x, 0)?
+        e.buf(1, wbuf, ly.ln1_w.off)?
+        e.buf(2, wbuf, ly.ln1_b.off)?
+        e.buf(3, b_xn, 0)?
+        e.params(4, [n_tok, vm.n_embd, vm.eps.to_bits(), 0u32])?
+        e.dispatch([n_tok, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // Q, K, V projections (concurrent!)
+        mm_pre.enc(e, wbuf, ly.q_w, at(b_xn, 0), at(b_q, 0), n_tok)?
+        mm_pre.enc(e, wbuf, ly.k_w, at(b_xn, 0), at(b_k, 0), n_tok)?
+        mm_pre.enc(e, wbuf, ly.v_w, at(b_xn, 0), at(b_v, 0), n_tok)?
+        e.barrier()?
+
+        // Q, K, V biases (concurrent!)
+        e.pipe(p_bias)?
+        e.buf(0, b_q, 0)?; e.buf(1, wbuf, ly.q_b.off)?; e.params(2, [n_tok, vm.n_embd, 0u32, 0u32])?
+        e.dispatch([ne4_gx, n_tok, 1u32], [64u32, 1u32, 1u32])?
+        e.buf(0, b_k, 0)?; e.buf(1, wbuf, ly.k_b.off)?; e.params(2, [n_tok, vm.n_embd, 0u32, 0u32])?
+        e.dispatch([ne4_gx, n_tok, 1u32], [64u32, 1u32, 1u32])?
+        e.buf(0, b_v, 0)?; e.buf(1, wbuf, ly.v_b.off)?; e.params(2, [n_tok, vm.n_embd, 0u32, 0u32])?
+        e.dispatch([ne4_gx, n_tok, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // 2D RoPE on Q and K (concurrent!)
+        e.pipe(p_rope2d)?
+        e.buf(0, b_q, 0)?; e.buf(1, b_inv_f, 0)?; e.buf(2, b_pos_w, 0)?; e.buf(3, b_pos_h, 0)?
+        e.params(4, [n_tok, vm.n_heads, vm.head_dim, 0u32])?
+        e.dispatch([rope_gx, n_tok, 1u32], [64u32, 1u32, 1u32])?
+        e.buf(0, b_k, 0)?; e.buf(1, b_inv_f, 0)?; e.buf(2, b_pos_w, 0)?; e.buf(3, b_pos_h, 0)?
+        e.params(4, [n_tok, vm.n_heads, vm.head_dim, 0u32])?
+        e.dispatch([rope_gx, n_tok, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // Bidirectional ViT FlashAttention (sparse window or global)
+        e.pipe(p_attn)?
+        e.buf(0, b_q, 0)?; e.buf(1, b_k, 0)?; e.buf(2, b_v, 0)?
+        e.buf(3, b_win_s, 0)?; e.buf(4, b_win_e, 0)?; e.buf(5, b_att, 0)?
+        e.params(6, [n_tok, vm.n_heads, scale_bits, if is_global { 0u32 } else { 1u32 }])?
+        e.dispatch([vm.n_heads, n_tok, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // attn_out + bias + residual add
+        mm_pre.enc(e, wbuf, ly.o_w, at(b_att, 0), at(b_o, 0), n_tok)?
+        e.barrier()?
+        e.pipe(p_bias)?
+        e.buf(0, b_o, 0)?; e.buf(1, wbuf, ly.o_b.off)?; e.params(2, [n_tok, vm.n_embd, 0u32, 0u32])?
+        e.dispatch([ne4_gx, n_tok, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(p_add)?
+        e.buf(0, b_x, 0)?; e.buf(1, b_o, 0)?; e.buf(2, b_x, 0)?
+        e.params(3, [n_tok * vm.n_embd, 1u32, 0u32])?
+        e.dispatch([ne_add_gx, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        // ln2 -> ffn_up + bias -> gelu_erf -> ffn_down + bias -> residual add
+        e.pipe(p_ln)?
+        e.buf(0, b_x, 0)?; e.buf(1, wbuf, ly.ln2_w.off)?; e.buf(2, wbuf, ly.ln2_b.off)?; e.buf(3, b_xn, 0)?
+        e.params(4, [n_tok, vm.n_embd, vm.eps.to_bits(), 0u32])?
+        e.dispatch([n_tok, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        mm_pre.enc(e, wbuf, ly.up_w, at(b_xn, 0), at(b_ff, 0), n_tok)?
+        e.barrier()?
+        e.pipe(p_bias)?
+        e.buf(0, b_ff, 0)?; e.buf(1, wbuf, ly.up_b.off)?; e.params(2, [n_tok, vm.n_ff, 0u32, 0u32])?
+        e.dispatch([nf4_gx, n_tok, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(p_gelu)?
+        e.buf(0, b_ff, 0)?; e.params(1, [n_tok * vm.n_ff, 0u32, 0u32, 0u32])?
+        e.dispatch([nf_gelu_gx, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+
+        mm_pre.enc(e, wbuf, ly.down_w, at(b_ff, 0), at(b_o, 0), n_tok)?
+        e.barrier()?
+        e.pipe(p_bias)?
+        e.buf(0, b_o, 0)?; e.buf(1, wbuf, ly.down_b.off)?; e.params(2, [n_tok, vm.n_embd, 0u32, 0u32])?
+        e.dispatch([ne4_gx, n_tok, 1u32], [64u32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(p_add)?
+        e.buf(0, b_x, 0)?; e.buf(1, b_o, 0)?; e.buf(2, b_x, 0)?
+        e.params(3, [n_tok * vm.n_embd, 1u32, 0u32])?
+        e.dispatch([ne_add_gx, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    }
+
+    // post_ln (in-place on b_x)
+    e.pipe(p_ln)?
+    e.buf(0, b_x, 0)?; e.buf(1, wbuf, vm.post_ln_w.off)?; e.buf(2, wbuf, vm.post_ln_b.off)?; e.buf(3, b_x, 0)?
+    e.params(4, [n_tok, vm.n_embd, vm.eps.to_bits(), 0u32])?
+    e.dispatch([n_tok, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // Fused inv_perm + 2x2 pixel-shuffle -> b_ps [n_out, 6144]
+    e.pipe(p_ps)?
+    e.buf(0, b_x, 0)?; e.buf(1, b_inv_perm, 0)?; e.buf(2, b_ds_perm, 0)?; e.buf(3, b_ps, 0)?
+    e.params(4, [n_out, vm.n_embd, (f * f), 0u32])?
+    e.dispatch([(vm.n_embd + 63) / 64, n_out, 1u32], [64u32, 1u32, 1u32])?
+    e.barrier()?
+
+    // 3-layer BF16 MLP projector: mm0 -> gelu -> mm1 -> gelu -> mm2 -> b_out [n_out, 6656]
+    mm_pre.enc(e, wbuf, vm.mm0_w, at(b_ps, 0), at(b_m0, 0), n_out)?
+    e.barrier()?
+    e.pipe(p_gelu)?
+    e.buf(0, b_m0, 0)?; e.params(1, [n_out * vm.mm0_w.n_out, 0u32, 0u32, 0u32])?
+    e.dispatch([(n_out * vm.mm0_w.n_out / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+    mm_pre.enc(e, wbuf, vm.mm1_w, at(b_m0, 0), at(b_m1, 0), n_out)?
+    e.barrier()?
+    e.pipe(p_gelu)?
+    e.buf(0, b_m1, 0)?; e.params(1, [n_out * vm.mm1_w.n_out, 0u32, 0u32, 0u32])?
+    e.dispatch([(n_out * vm.mm1_w.n_out / 4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+    mm_pre.enc(e, wbuf, vm.mm2_w, at(b_m1, 0), at(b_out, 0), n_out)?
+    e.barrier()?
+
+    e.submit()?
+    let _span = e.wait()?
+    let data = read_f32(b_out, 0, no * vm.proj_dim.to_u64())?
+    let t1 = std.perf.now_ns()
+
+    // Explicit release before measuring alloc_after (defers still protect error paths).
+    VisionEmbed {
+        orig_w: img.width,
+        orig_h: img.height,
+        grid_w: grid_w,
+        grid_h: grid_h,
+        n_out: n_out,
+        n_embd: vm.proj_dim,
+        data: data,
+        encode_ns: t1 - t0,
+        alloc_before: alloc_before,
+        alloc_peak: alloc_peak,
+        alloc_after: 0,
+    }
+}
+
+/// Public entry point that encodes an image from raw bytes and records `alloc_after` AFTER all
+/// `mmproj` and ViT Metal buffers have been released!
+pub fn vision_encode_bytes(g: Gpu, mmproj_path: str, img_bytes: [u8]) -> VisionEmbed needs { GpuSys } fails { GpuError } {
+    let ve = encode_image_bytes(g, mmproj_path, img_bytes)?
+    ve.alloc_after = g.info(2)
+    ve
+}
+
+/// Public entry point that reads an image file from disk and encodes it on-demand.
+pub fn vision_encode_file(g: Gpu, mmproj_path: str, img_path: str) -> VisionEmbed needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let raw = try { std.sys.Fs.read(img_path)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read image $img_path" }
+    }
+    vision_encode_bytes(g, mmproj_path, raw)?
+}
+
+priv fn VisionEmbed.clone_cached(ve: VisionEmbed, alloc_now: u64) -> VisionEmbed {
+    VisionEmbed {
+        orig_w: ve.orig_w,
+        orig_h: ve.orig_h,
+        grid_w: ve.grid_w,
+        grid_h: ve.grid_h,
+        n_out: ve.n_out,
+        n_embd: ve.n_embd,
+        data: ve.data.clone(),
+        encode_ns: 0,
+        alloc_before: alloc_now,
+        alloc_peak: alloc_now,
+        alloc_after: alloc_now,
+    }
+}
+
+priv struct VisionCacheSlot {
+    key: [u8; 32]
+    embed: VisionEmbed
+    last_used: u64
+}
+
+/// Content-addressed (SHA-256) LRU cache of encoded ViT-G/14 vision embeddings in host RAM.
+/// Multi-turn multimodal chats with the same image reuse cached embeddings in 0.0 ms with 0 B GPU spike.
+pub struct VisionCache {
+    priv slots: Vec<VisionCacheSlot>
+    priv clock: u64
+    pub max_slots: u32
+    pub hits: u64
+    pub misses: u64
+}
+
+pub fn VisionCache.new(max_slots: u32) -> VisionCache {
+    VisionCache { slots: [], clock: 0, max_slots: max_slots, hits: 0, misses: 0 }
+}
+
+/// Computes SHA-256(mmproj_path || 0x00 || img_bytes).
+pub fn vision_cache_key(mmproj_path: str, img_bytes: [u8]) -> [u8; 32] {
+    let mp = std.bytes.of_str(mmproj_path)
+    let buf: Vec<u8> = Vec.with_capacity(mp.len() + 1 + img_bytes.len())
+    for b in mp { buf.push(b) }
+    buf.push(0u8)
+    for b in img_bytes { buf.push(b) }
+    std.crypto.sha256(buf)
+}
+
+priv fn key_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn VisionCache.lookup(mut vc: VisionCache, key: [u8; 32], alloc_now: u64) -> Option<VisionEmbed> {
+    for i in 0u64..vc.slots.len() {
+        if key_eq(vc.slots[i].key, key) {
+            vc.clock += 1
+            vc.slots[i].last_used = vc.clock
+            vc.hits += 1
+            return .Some(vc.slots[i].embed.clone_cached(alloc_now))
+        }
+    }
+    .None
+}
+
+pub fn VisionCache.insert(mut vc: VisionCache, key: [u8; 32], move ve: VisionEmbed) {
+    if vc.max_slots == 0 { return }
+    vc.clock += 1
+    let ts = vc.clock
+    for i in 0u64..vc.slots.len() {
+        if key_eq(vc.slots[i].key, key) {
+            vc.slots[i].embed = ve
+            vc.slots[i].last_used = ts
+            return
+        }
+    }
+    if vc.slots.len().to_u32() < vc.max_slots {
+        vc.slots.push(VisionCacheSlot { key: key, embed: ve, last_used: ts })
+        return
+    }
+    let victim: u64 = 0
+    let oldest: u64 = 18_446_744_073_709_551_615u64
+    for i in 0u64..vc.slots.len() {
+        if vc.slots[i].last_used < oldest {
+            oldest = vc.slots[i].last_used
+            victim = i
+        }
+    }
+    vc.slots[victim] = VisionCacheSlot { key: key, embed: ve, last_used: ts }
+}
+
+/// Returns `(embed, cache_hit)` for raw image bytes.
+pub fn VisionCache.get_or_encode_bytes(mut vc: VisionCache, g: Gpu, mmproj_path: str, img_bytes: [u8]) -> (VisionEmbed, bool) needs { GpuSys } fails { GpuError } {
+    let key = vision_cache_key(mmproj_path, img_bytes)
+    let alloc_now = g.info(2)
+    if vc.lookup(key, alloc_now) is .Some(hit) {
+        return (hit, true)
+    }
+    vc.misses += 1
+    let ve = vision_encode_bytes(g, mmproj_path, img_bytes)?
+    let out = ve.clone_cached(ve.alloc_after)
+    // Preserve fresh encode telemetry on the returned miss copy.
+    out.encode_ns = ve.encode_ns
+    out.alloc_before = ve.alloc_before
+    out.alloc_peak = ve.alloc_peak
+    out.alloc_after = ve.alloc_after
+    vc.insert(key, move ve)
+    (out, false)
+}
+
+/// Returns `(embed, cache_hit)` for an image file on disk.
+pub fn VisionCache.get_or_encode_file(mut vc: VisionCache, g: Gpu, mmproj_path: str, img_path: str) -> (VisionEmbed, bool) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let raw = try { std.sys.Fs.read(img_path)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read image $img_path" }
+    }
+    vc.get_or_encode_bytes(g, mmproj_path, raw)?
+}
+
+test "VisionCache SHA-256 content keying and LRU eviction" {
+    let k1 = vision_cache_key("m1.gguf", [1u8, 2, 3, 4])
+    let k1b = vision_cache_key("m1.gguf", [1u8, 2, 3, 4])
+    let k2 = vision_cache_key("m1.gguf", [1u8, 2, 3, 5])
+    let k3 = vision_cache_key("m2.gguf", [1u8, 2, 3, 4])
+    assert key_eq(k1, k1b)
+    assert !key_eq(k1, k2)
+    assert !key_eq(k1, k3)
+
+    let vc = VisionCache.new(2)
+    let e1 = VisionEmbed { orig_w: 16, orig_h: 16, grid_w: 2, grid_h: 2, n_out: 1, n_embd: 2, data: [1.0f32, 2.0f32], encode_ns: 1000, alloc_before: 100, alloc_peak: 200, alloc_after: 100 }
+    let e2 = VisionEmbed { orig_w: 16, orig_h: 16, grid_w: 2, grid_h: 2, n_out: 1, n_embd: 2, data: [2.0f32, 3.0f32], encode_ns: 1000, alloc_before: 100, alloc_peak: 200, alloc_after: 100 }
+    let e3 = VisionEmbed { orig_w: 16, orig_h: 16, grid_w: 2, grid_h: 2, n_out: 1, n_embd: 2, data: [3.0f32, 4.0f32], encode_ns: 1000, alloc_before: 100, alloc_peak: 200, alloc_after: 100 }
+    vc.insert(k1, move e1)
+    vc.insert(k2, move e2)
+    // Touch k1 so k2 becomes least-recently-used.
+    let .Some(h1) = vc.lookup(k1, 100) else { assert false; return }
+    assert h1.data[0] == 1.0f32
+    assert h1.encode_ns == 0
+    assert h1.alloc_peak == 100
+    assert vc.hits == 1
+    // Insert k3 -> must evict k2, keep k1.
+    vc.insert(k3, move e3)
+    assert vc.lookup(k2, 100) is .None
+    assert vc.lookup(k1, 100) is .Some(_)
+    assert vc.lookup(k3, 100) is .Some(_)
+    assert vc.hits == 3
+}

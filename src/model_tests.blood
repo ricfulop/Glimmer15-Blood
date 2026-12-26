@@ -1,0 +1,99 @@
+namespace bcpp
+
+priv const SYNTH_MODEL: str = "tests/synth_glimmer.gguf"
+
+priv fn head_synth() -> Model needs { GpuSys } fails { GpuError } {
+    let g = Gpu.open()?
+    Model.open(g, SYNTH_MODEL)?
+}
+
+priv fn parse_error(head: [u8], file_len: u64) -> str {
+    try { let _m = parse_meta(head, file_len)?; "none" } catch { GpuError { message } => message }
+}
+
+priv fn type_offset(head: [u8], name: str) -> u64 {
+    let info = gguf.inspect(head, 0)
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        if t.name.to_str(head) is .Some(n) {
+            if n == name { return t.name.offset + t.name.len + 4 + 8 * t.n_dims.to_u64() }
+        }
+    }
+    0
+}
+
+priv fn name_offset(head: [u8], name: str) -> u64 {
+    let info = gguf.inspect(head, 0)
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        if t.name.to_str(head) is .Some(n) {
+            if n == name { return t.name.offset }
+        }
+    }
+    0
+}
+
+test "synthetic muse-glimmer opens with hybrid SWA/Global config and all 14 tensors per layer" {
+    provide { GpuSys } {
+        let m = head_synth()?
+        let c = m.config
+        assert c.layers == 4 && c.n_swa_layers == 3 && c.n_global_layers == 1
+        assert c.n_embd == 512 && c.n_ff == 1024 && c.heads == 32 && c.kv_heads == 2 && c.head_dim == 128
+        assert c.n_vocab == 512 && c.swa_window == 4
+        assert m.weights.layers.len() == 4
+        assert m.weights.layers[0].is_swa && m.weights.layers[0].kv_slot == 0
+        assert m.weights.layers[1].is_swa && m.weights.layers[1].kv_slot == 1
+        assert m.weights.layers[2].is_swa && m.weights.layers[2].kv_slot == 2
+        assert !m.weights.layers[3].is_swa && m.weights.layers[3].kv_slot == 0
+        assert m.refs.len() == 59
+    }
+}
+
+test "rejects an architecture other than muse-glimmer" {
+    provide { GpuSys } {
+        let m = head_synth()?
+        let h = m.head.clone()
+        assert parse_error(h, m.file_len) == "none"
+        let .Some(sp) = gguf.get_str_span(h, "general.architecture") else { assert false; return }
+        h[sp.offset] = 120u8
+        assert parse_error(h, m.file_len).contains("unsupported architecture xuse-glimmer")
+    }
+}
+
+test "rejects an unsupported tensor type and a missing layer tensor" {
+    provide { GpuSys } {
+        let m = head_synth()?
+        let h = m.head.clone()
+        let at = type_offset(h, "output_norm.weight")
+        assert at > 0 && h[at] == 0u8
+        h[at] = 19u8
+        assert parse_error(h, m.file_len).contains("unsupported tensor type 19")
+        let h2 = m.head.clone()
+        let na = name_offset(h2, "blk.2.attn_gate.weight")
+        assert na > 0
+        h2[na] = 88u8
+        assert parse_error(h2, m.file_len).contains("missing tensor blk.2.attn_gate.weight")
+    }
+}
+
+test "rejects a truncated file and a bad magic number on disk" {
+    provide { GpuSys, std.sys.Host } {
+        let m = head_synth()?
+        let n = m.config.data_offset + 64
+        let cut: Vec<u8> = m.head.view_of()[0..m.head.len()].to_vec()
+        let bad = cut.clone()
+        bad[0] = 88u8
+        let dir = std.r#test.TempDir.with_prefix("bcpp-model")?
+        defer { let _r = try dir.close() }
+        let p_cut = std.path.join(dir.path(), "cut.gguf")
+        let p_bad = std.path.join(dir.path(), "bad.gguf")
+        std.sys.Fs.write(p_cut, cut)?
+        std.sys.Fs.write(p_bad, bad)?
+        let g = Gpu.open()?
+        let e_cut = try { let _m = Model.open(g, p_cut)?; "none" } catch { GpuError { message } => message }
+        let e_bad = try { let _m = Model.open(g, p_bad)?; "none" } catch { GpuError { message } => message }
+        assert n > m.config.data_offset
+        assert e_cut.contains("truncated GGUF file")
+        assert e_bad.contains("bad magic")
+    }
+}

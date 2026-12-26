@@ -1,0 +1,63 @@
+/// Encoders for the shared-prefix attention kernels (SWA FP16 ring & Global INT4 q4_gs32_zpf16).
+namespace bcpp
+
+/// Prefix tokens per partial result.
+pub const PREFIX_CHUNK: u32 = 512
+
+/// Query heads tiled per threadgroup (matches RQ=4 in attn_prefix.metal).
+pub const ATTN_RQ: u32 = 4
+
+@derive(Copy)
+pub struct AttnPipes {
+    priv prefix_swa: Pipe
+    priv prefix_q4: Pipe
+    priv merge: Pipe
+}
+
+pub fn AttnPipes.open(g: Gpu, s: Shape) -> AttnPipes needs { GpuSys } fails { GpuError } {
+    let br = if s.rows == 16 { 8u32 } else { s.rows }
+    let c = s.consts()
+    AttnPipes {
+        prefix_swa: g.pipeline("attn_prefix_swa_b${br}_rq${ATTN_RQ}_d${s.head_dim}", c)?,
+        prefix_q4: g.pipeline("attn_prefix_q4_b${br}_rq${ATTN_RQ}_d${s.head_dim}", c)?,
+        merge: g.pipeline("attn_merge", c)?,
+    }
+}
+
+pub fn AttnPipes.enc_prefix_swa(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At, pos: At) needs { GpuSys } fails { GpuError } {
+    if a.n_prefix_parts == 0 { return }
+    let gx = if s.rows == 16 { 2u32 } else { 1u32 }
+    let gy = s.heads / ATTN_RQ
+    e.pipe(p.prefix_swa)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, part_o.buf, part_o.off)?
+    e.buf(4, part_ms.buf, part_ms.off)?
+    e.params(5, a.words())?
+    e.buf(6, pos.buf, pos.off)?
+    e.dispatch([gx, gy, a.n_prefix_parts], [s.head_dim, 1u32, 1u32])?
+}
+
+pub fn AttnPipes.enc_prefix_q4(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At) needs { GpuSys } fails { GpuError } {
+    if a.n_prefix_parts == 0 { return }
+    let gx = if s.rows == 16 { 2u32 } else { 1u32 }
+    let gy = s.heads / ATTN_RQ
+    e.pipe(p.prefix_q4)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, part_o.buf, part_o.off)?
+    e.buf(4, part_ms.buf, part_ms.off)?
+    e.params(5, a.words())?
+    e.dispatch([gx, gy, a.n_prefix_parts], [s.head_dim, 1u32, 1u32])?
+}
+
+pub fn AttnPipes.enc_merge(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, part_o: At, part_ms: At, out: At) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.merge)?
+    e.buf(0, part_o.buf, part_o.off)?
+    e.buf(1, part_ms.buf, part_ms.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, a.words())?
+    e.dispatch([s.rows * s.heads, 1u32, 1u32], [s.head_dim / 4, 1u32, 1u32])?
+}

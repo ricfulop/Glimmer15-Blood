@@ -1,0 +1,504 @@
+/// Command line entry.
+/// `blood_cpp selfcheck` compiles all Metal shaders and reports device info.
+/// `blood_cpp info MODEL` prints the Muse Glimmer 1.5 model config and tensor inventory.
+/// `blood_cpp tokenize MODEL FILE` prints the token IDs of a text file.
+/// `blood_cpp debug-logits MODEL IDS_JSON` runs `debug_forward` and prints layer0/logits JSON for parity verification.
+/// `blood_cpp generate MODEL --file PROMPT -n N [--ignore-eos] [--json] [--save-prefix PATH] [--load-prefix PATH]`
+/// `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [--ignore-eos] [--json] [--demo]`
+namespace bcpp
+
+priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    // Verify all 15 GGML quant formats (F32, F16, BF16, Q4_0, Q4_1, Q8_0, IQ4_NL, Q2_K..Q6_K, IQ3_XXS/S, IQ2_S)
+    // compile cleanly across prefill + decode r1/r8/r16 Metal pipelines.
+    for r in [1u32, 8u32, 16u32] {
+        let s = Shape { rows: r, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
+        let _mm = MatmulPipes.open(g, s)?
+    }
+    let s1 = Shape { rows: 1, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
+    let mp = MatmulPrePipes.open(g, s1)?
+    mp.release()
+    std.sys.Stdio.eprintln("shaders ok (15 quant types x r1/r8/r16/prefill), max buffer ${g.info(0)}, page size ${g.info(5)}")
+}
+
+priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, path)?
+    let text = m.info_text()
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+/// Prints the token IDs of the UTF-8 text in `file`, BOS first, as a JSON array on one line.
+priv fn tokenize(model: str, file: str) needs { std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let tok = Tokenizer.from_file(model)?
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+    let ids = tok.encode(text, true)
+    let s: str = "["
+    for k in 0u64..ids.len() {
+        if k > 0 { s.push(", ") }
+        s.push("${ids[k]}")
+    }
+    s.push("]\n")
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+priv fn out(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+/// Nanoseconds as milliseconds with three decimals.
+priv fn ms(ns: u64) -> str {
+    let us = ns / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$frac"
+}
+
+priv fn json_ids(ids: [u32]) -> str {
+    let s: str = "["
+    for k in 0u64..ids.len() {
+        if k > 0 { s.push(", ") }
+        s.push("${ids[k]}")
+    }
+    s.push("]")
+    s
+}
+
+/// Encodes an image via on-demand ViT-G/14 and prints shape, timing, memory release audit, and first values.
+priv fn vision_cmd(mmproj: str, img_path: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let ve = vision_encode_file(g, mmproj, img_path)?
+    let mean: f64 = 0.0
+    let norm2: f64 = 0.0
+    for v in ve.data {
+        let fv = v.to_f64()
+        mean += fv
+        norm2 += fv * fv
+    }
+    let n = ve.data.len().to_f64()
+    mean = if n > 0.0 { mean / n } else { 0.0 }
+    let rms = if n > 0.0 { std.f64.sqrt(norm2 / n) } else { 0.0 }
+    let head_s: str = "["
+    let k_max = if ve.data.len() < 8 { ve.data.len() } else { 8 }
+    for i in 0u64..k_max {
+        if i > 0 { head_s.push(", ") }
+        head_s.push("${ve.data[i]}")
+    }
+    head_s.push("]")
+    out("{\"orig_w\": ${ve.orig_w}, \"orig_h\": ${ve.orig_h}, \"grid_w\": ${ve.grid_w}, \"grid_h\": ${ve.grid_h}, \"n_out\": ${ve.n_out}, \"n_embd\": ${ve.n_embd}, \"encode_ms\": ${ms(ve.encode_ns)}, \"alloc_before\": ${ve.alloc_before}, \"alloc_peak\": ${ve.alloc_peak}, \"alloc_after\": ${ve.alloc_after}, \"mean\": $mean, \"rms\": $rms, \"head8\": $head_s}\n")?
+}
+
+/// Runs `debug_forward` on a JSON array of token IDs and writes layer0 + logits as JSON.
+priv fn debug_logits(model: str, ids_json: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let ids: Vec<u32> = try { std.json.decode(ids_json)? } catch {
+        std.json.Bad { .. } => fail GpuError { message: "IDS_JSON must be a JSON array of u32 token IDs" }
+    }
+    let g = Gpu.open()?
+    let m = Model.open(g, model)?
+    let gr = Graph.open(g, m, ids.len().to_u32() + 16, 16, 1)?
+    let d = gr.debug_forward(ids)?
+    let s: str = "{\"n_tokens\": ${ids.len()}, \"n_embd\": ${m.config.n_embd}, \"n_vocab\": ${m.config.n_vocab}, \"kv_bytes\": ${gr.kv_bytes()}, \"gpu_alloc\": ${g.info(2)}, \"layer0_last\": ["
+    let ne = m.config.n_embd.to_u64()
+    let base = (ids.len() - 1) * ne
+    for i in 0u64..ne {
+        if i > 0 { s.push(", ") }
+        s.push("${d.layer0[base + i]}")
+    }
+    s.push("], \"logits\": [")
+    for i in 0u64..d.logits.len() {
+        if i > 0 { s.push(", ") }
+        s.push("${d.logits[i]}")
+    }
+    s.push("]}\n")
+    out(s)?
+}
+
+/// Greedy decoding of up to `n` tokens after the prompt in `file`.
+/// When `dflash_path` is non-empty, runs DFlash-2 block-parallel speculative decoding.
+priv fn generate(model: str, file: str, n: u32, ignore_eos: bool, json: bool, save_prefix: str, load_prefix: str, max_prefix_opt: u32, max_tail_opt: u32, dflash_path: str, dflash_draft: u32) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, model)?
+    let tok = Tokenizer.from_head(m.head)?
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+    let ids = tok.encode(text, m.config.add_bos)
+    let np = ids.len()
+    let use_df = !dflash_path.is_empty()
+    let min_cap_p = if use_df { np.to_u32() + n + 64 } else { (np - 1).to_u32() + 64 }
+    let cap_p = if max_prefix_opt > min_cap_p { max_prefix_opt } else { min_cap_p }
+    let cap_t = if use_df { 16u32 } else if max_tail_opt > n + 1 { max_tail_opt } else { n + 1 }
+    let gr = Graph.open(g, m, cap_p, cap_t, 1)?
+
+    if use_df {
+        let df = DFlash.open(g, dflash_path, m.config, dflash_draft)?
+        defer df.release()
+        let t0 = std.perf.now_ns()
+        if np > 1 {
+            gr.prefill_tap(ids[0..np - 1], mut df)?
+        }
+        let (am0, _lg0) = gr.verify_block([ids[np - 1]], df, false, ignore_eos)?
+        gr.prefix_len += 1
+        df.ingest_ctx(1, (np - 1).to_u32())?
+        let t1 = std.perf.now_ns()
+
+        let generated: Vec<u32> = []
+        let dec = Utf8Decoder.new()
+        let sm = Sampler.new(1)
+        let sp = SampleParams.greedy()
+        let cycles: u64 = 0
+        let total_emitted: u64 = 0
+        let sum_prop_ns: u64 = 0
+        let sum_ver_ns: u64 = 0
+        let sum_ing_ns: u64 = 0
+        let anchor = am0[0]
+        if n > 0 && (ignore_eos || !is_eog(m.config, anchor)) {
+            generated.push(anchor)
+            if !json { out(dec.push(tok.token_bytes(anchor)))? }
+            while generated.len().to_u32() < n {
+                let rem = n - generated.len().to_u32()
+                let cyc = dflash_cycle(mut gr, mut df, anchor, rem, sp, mut sm, ignore_eos)?
+                cycles += 1
+                total_emitted += cyc.emitted.len()
+                sum_prop_ns += cyc.propose_ns
+                sum_ver_ns += cyc.verify_ns
+                sum_ing_ns += cyc.ingest_ns
+                let stop = for t in cyc.emitted {
+                    if !ignore_eos && is_eog(m.config, t) { break true }
+                    generated.push(t)
+                    if !json { out(dec.push(tok.token_bytes(t)))? }
+                    if generated.len().to_u32() >= n { break true }
+                } else {
+                    false
+                }
+                if stop { break }
+                anchor = cyc.next_anchor
+            }
+        }
+        let t2 = std.perf.now_ns()
+        let mean_acc = if cycles > 0 { total_emitted.to_f64() / cycles.to_f64() } else { 0.0 }
+        if json {
+            out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}, \"propose_ms\": ${ms(sum_prop_ns)}, \"verify_ms\": ${ms(sum_ver_ns)}, \"ingest_ms\": ${ms(sum_ing_ns)}, \"dflash_cycles\": $cycles, \"dflash_draft\": ${df.n_draft}, \"mean_accept\": $mean_acc, \"cap_p\": $cap_p, \"cap_t\": $cap_t, \"kv_bytes\": ${gr.kv_bytes() + df.kv_bytes()}, \"gpu_alloc\": ${g.info(2)}}\n")?
+        } else {
+            out("${dec.finish()}\n")?
+        }
+        return
+    }
+
+    let t0 = std.perf.now_ns()
+    if load_prefix != "" {
+        let _plen = gr.load_prefix(load_prefix)?
+    } else {
+        gr.prefill(ids[0..np - 1])?
+    }
+    if save_prefix != "" {
+        gr.save_prefix(save_prefix)?
+    }
+    let t1 = std.perf.now_ns()
+    let generated: Vec<u32> = []
+    let dec = Utf8Decoder.new()
+    let cur = ids[np - 1]
+    for s in 0u32..n {
+        let next = gr.decode_step_ex([cur], [gr.prefix_len + s], [s + 1], 1, ignore_eos)?
+        let t = next[0]
+        if !ignore_eos && is_eog(m.config, t) { break }
+        generated.push(t)
+        if !json { out(dec.push(tok.token_bytes(t)))? }
+        cur = t
+    }
+    let t2 = std.perf.now_ns()
+    if json {
+        out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}, \"cap_p\": $cap_p, \"cap_t\": $cap_t, \"kv_bytes\": ${gr.kv_bytes()}, \"gpu_alloc\": ${g.info(2)}}\n")?
+    } else {
+        out("${dec.finish()}\n")?
+    }
+}
+
+/// Parses `MODEL --file PROMPT -n N [--ignore-eos] [--json] [--save-prefix PATH] [--load-prefix PATH] [--max-prefix N] [--max-tail N] [--dflash PATH] [--dflash-draft N]`.
+priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let usage = "usage: blood_cpp generate MODEL --file PROMPT -n N [--ignore-eos] [--json] [--save-prefix PATH] [--load-prefix PATH] [--max-prefix N] [--max-tail N] [--dflash PATH] [--dflash-draft N]"
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let file: str = ""
+    let save_prefix: str = ""
+    let load_prefix: str = ""
+    let dflash_path: str = ""
+    let dflash_draft: u32 = 7
+    let n: u32 = 0
+    let max_prefix_opt: u32 = 0
+    let max_tail_opt: u32 = 0
+    let have_n = false
+    let ignore_eos = false
+    let json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--ignore-eos" { ignore_eos = true } else if a == "--json" { json = true } else if (a == "--file" || a == "-n" || a == "--save-prefix" || a == "--load-prefix" || a == "--max-prefix" || a == "--max-tail" || a == "--dflash" || a == "--dflash-draft") && i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if a == "--file" { file = v } else if a == "--save-prefix" { save_prefix = v } else if a == "--load-prefix" { load_prefix = v } else if a == "--dflash" { dflash_path = v } else if a == "--dflash-draft" {
+                dflash_draft = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--dflash-draft wants a number, got $v" } }
+            } else if a == "--max-prefix" {
+                max_prefix_opt = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-prefix wants a number, got $v" } }
+            } else if a == "--max-tail" {
+                max_tail_opt = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-tail wants a number, got $v" } }
+            } else {
+                n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                have_n = true
+            }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if file == "" || !have_n { fail GpuError { message: usage } }
+    generate(args[1].clone(), file, n, ignore_eos, json, save_prefix, load_prefix, max_prefix_opt, max_tail_opt, dflash_path, dflash_draft)?
+}
+
+priv fn read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
+    try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
+        std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
+    }
+}
+
+/// Exit code after Ctrl-C: 128 plus the number of SIGINT, as shells report it.
+priv const EXIT_INTERRUPTED: u8 = 130
+
+/// Runs the agents of `suffix_file` on the shared text of `prefix_file` (M5). Returns the exit code.
+priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eos: bool, json: bool, demo: bool) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, model)?
+    let tok = Tokenizer.from_head(m.head)?
+    let prefix = tok.encode(read_file(prefix_file)?, true)
+    let texts = parse_suffixes_json(read_file(suffix_file)?)?
+    let sufs: Vec<Vec<u32>> = []
+    for t in texts { sufs.push(tok.encode(t, false)) }
+    if demo {
+        return if run_demo(g, m, tok, prefix, sufs, n, ignore_eos)? { 0 } else { EXIT_INTERRUPTED }
+    }
+    let lens: Vec<u32> = [sufs[a].len().to_u32() for a in 0u64..sufs.len()]
+    let ag = Agents.open(g, m, prefix, sufs, n, ignore_eos)?
+    ag.run()?
+    let decode_ns: u64 = 0
+    for x in ag.step_ns { decode_ns += x }
+    if json {
+        let ts: str = "["
+        for a in 0u64..ag.generated.len() {
+            if a > 0 { ts.push(", ") }
+            ts.push(json_ids(ag.generated[a]))
+        }
+        ts.push("]")
+        out("{\"prefix_len\": ${ag.prefix_len}, \"suffix_lens\": ${json_ids(lens)}, \"tokens\": $ts, \"prefill_ms\": ${ms(ag.prefill_ns)}, \"decode_ms\": ${ms(decode_ns)}, \"steps\": ${ag.steps}, \"step_ms\": ${ms(median_ns(ag.step_ns))}, \"step_gpu_ms\": ${ms(median_ns(ag.step_gpu_ns))}, \"kv_bytes\": ${ag.kv_bytes()}, \"gpu_alloc\": ${g.info(2)}}\n")?
+    } else {
+        for a in 0u64..ag.generated.len() {
+            let dec = Utf8Decoder.new()
+            let text = dec.push(tok.decode(ag.generated[a]))
+            out("--- agent $a ---\n$text${dec.finish()}\n")?
+        }
+    }
+    0
+}
+
+/// Parses `MODEL --prefix FILE --suffixes FILE -n N [--ignore-eos] [--json] [--demo]`, flags in any order.
+priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
+    let usage = "usage: blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [--ignore-eos] [--json] [--demo]"
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let prefix: str = ""
+    let suffixes: str = ""
+    let n: u32 = 0
+    let have_n = false
+    let ignore_eos = false
+    let json = false
+    let demo = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--ignore-eos" { ignore_eos = true } else if a == "--json" { json = true } else if a == "--demo" { demo = true } else if (a == "--prefix" || a == "--suffixes" || a == "-n") && i + 1 < args.len() {
+            let v = args[i + 1].clone()
+            if a == "--prefix" { prefix = v } else if a == "--suffixes" { suffixes = v } else {
+                n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+                have_n = true
+            }
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    if prefix == "" || suffixes == "" || !have_n { fail GpuError { message: usage } }
+    if demo && json { fail GpuError { message: "--demo and --json cannot be used together" } }
+    agents(args[1].clone(), prefix, suffixes, n, ignore_eos, json, demo)?
+}
+
+/// Parses `MODEL [--mmproj PATH] [--dflash PATH] [--dflash-draft 7] [--model-name NAME] [--host 127.0.0.1] [--port 8000] [--max-prefix 8192] [--max-tail 2048] [--max-batch 8] [--prefix-cache-slots 8] [--prefix-cache-dir PATH]`.
+priv fn serve_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock } fails { GpuError } {
+    let usage = "usage: blood_cpp serve MODEL [--mmproj PATH] [--dflash PATH] [--dflash-draft 7] [--model-name NAME] [--host 127.0.0.1] [--port 8000] [--max-prefix 8192] [--max-tail 2048] [--max-batch 8] [--prefix-cache-slots 8] [--prefix-cache-dir PATH]"
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let mmproj: str = ""
+    let dflash: str = ""
+    let dflash_draft: u32 = 7
+    let model_name: str = "muse-glimmer-1.5-30b-rlm"
+    let host: str = "127.0.0.1"
+    let port: u16 = 8000
+    let max_prefix: u32 = 8192
+    let max_tail: u32 = 2048
+    let max_batch: u32 = 8
+    let prefix_cache_slots: u32 = 8
+    let prefix_cache_dir: str = "/tmp/glimmer-blood-lru"
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i].clone()
+        if i + 1 >= args.len() { fail GpuError { message: usage } }
+        let v = args[i + 1].clone()
+        if a == "--mmproj" { mmproj = v }
+        else if a == "--dflash" { dflash = v }
+        else if a == "--dflash-draft" {
+            dflash_draft = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--dflash-draft wants a number, got $v" } }
+        }
+        else if a == "--model-name" { model_name = v }
+        else if a == "--host" { host = v }
+        else if a == "--prefix-cache-dir" { prefix_cache_dir = v }
+        else if a == "--prefix-cache-slots" {
+            prefix_cache_slots = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--prefix-cache-slots wants a number, got $v" } }
+        }
+        else if a == "--max-batch" {
+            max_batch = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-batch wants a number, got $v" } }
+        }
+        else if a == "--port" {
+            let p = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--port wants a number, got $v" } }
+            port = p.to_u16()
+        } else if a == "--max-prefix" {
+            max_prefix = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-prefix wants a number, got $v" } }
+        } else if a == "--max-tail" {
+            max_tail = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-tail wants a number, got $v" } }
+        } else { fail GpuError { message: usage } }
+        i += 2
+    }
+    serve(ServeConfig {
+        model_path: args[1].clone(),
+        mmproj_path: mmproj,
+        dflash_path: dflash,
+        dflash_draft: dflash_draft,
+        model_name: model_name,
+        host: host,
+        port: port,
+        max_prefix: max_prefix,
+        max_tail: max_tail,
+        max_batch: max_batch,
+        prefix_cache_slots: prefix_cache_slots,
+        prefix_cache_dir: prefix_cache_dir,
+    })?
+}
+
+/// Parses `MODEL --prompt FILE [--dflash PATH] [--dflash-draft 7] [--branches 1..8] [--max-turns 6] [--max-tokens 1024] [--max-prefix 65536] [--temperature 0.0] [--effort medium] [--workdir DIR] [--json]`.
+priv fn rlm_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { GpuError } {
+    let usage = "usage: blood_cpp rlm MODEL --prompt FILE [--dflash PATH] [--dflash-draft 7] [--branches 1..8] [--max-turns 6] [--max-tokens 1024] [--max-prefix 65536] [--temperature 0.0] [--effort medium] [--workdir DIR] [--json]"
+    if args.len() < 2 { fail GpuError { message: usage } }
+    let dflash: str = ""
+    let dflash_draft: u32 = 7
+    let prompt_file: str = ""
+    let workdir: str = ""
+    let effort: str = "medium"
+    let branches: u32 = 1
+    let max_turns: u32 = 6
+    let max_tokens: u32 = 1024
+    let max_prefix: u32 = 65536
+    let temperature: f32 = 0.0f32
+    let json = false
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--json" {
+            json = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { fail GpuError { message: usage } }
+        let v = args[i + 1].clone()
+        if a == "--prompt" { prompt_file = v }
+        else if a == "--dflash" { dflash = v }
+        else if a == "--workdir" { workdir = v }
+        else if a == "--effort" { effort = v }
+        else if a == "--dflash-draft" {
+            dflash_draft = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--dflash-draft wants a number, got $v" } }
+        }
+        else if a == "--branches" {
+            branches = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--branches wants a number, got $v" } }
+        }
+        else if a == "--max-turns" {
+            max_turns = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-turns wants a number, got $v" } }
+        }
+        else if a == "--max-tokens" {
+            max_tokens = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-tokens wants a number, got $v" } }
+        }
+        else if a == "--max-prefix" {
+            max_prefix = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-prefix wants a number, got $v" } }
+        }
+        else if a == "--temperature" {
+            let tf = std.num.parse_f64(v) catch { _ => fail GpuError { message: "--temperature wants a float, got $v" } }
+            temperature = tf.to_f32()
+        }
+        else { fail GpuError { message: usage } }
+        i += 2
+    }
+    if prompt_file.is_empty() { fail GpuError { message: usage } }
+    run_rlm(RlmConfig {
+        model_path: args[1].clone(),
+        dflash_path: dflash,
+        dflash_draft: dflash_draft,
+        prompt_file: prompt_file,
+        workdir: workdir,
+        effort: effort,
+        branches: branches,
+        max_turns: max_turns,
+        max_tokens: max_tokens,
+        max_prefix: max_prefix,
+        temperature: temperature,
+        json: json,
+    })?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "help" }
+    provide { GpuSys } {
+        try {
+            match command {
+                "selfcheck" => selfcheck()?
+                "info" => {
+                    if args.len() < 2 { fail GpuError { message: "usage: blood_cpp info MODEL" } }
+                    info(args[1].clone())?
+                }
+                "tokenize" => {
+                    if args.len() < 3 { fail GpuError { message: "usage: blood_cpp tokenize MODEL FILE" } }
+                    tokenize(args[1].clone(), args[2].clone())?
+                }
+                "debug-logits" => {
+                    if args.len() < 3 { fail GpuError { message: "usage: blood_cpp debug-logits MODEL IDS_JSON" } }
+                    debug_logits(args[1].clone(), args[2].clone())?
+                }
+                "vision" => {
+                    if args.len() < 3 { fail GpuError { message: "usage: blood_cpp vision MMPROJ IMAGE" } }
+                    vision_cmd(args[1].clone(), args[2].clone())?
+                }
+                "generate" => generate_cmd(args)?
+                "agents" => return agents_cmd(args)?
+                "serve" => serve_cmd(args)?
+                "rlm" => rlm_cmd(args)?
+                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL | tokenize MODEL FILE | debug-logits MODEL IDS_JSON | vision MMPROJ IMAGE | generate MODEL --file PROMPT -n N | agents MODEL --prefix FILE --suffixes FILE -n N | serve MODEL [--mmproj PATH] [--dflash PATH] [--max-batch 8] [--port 8000] | rlm MODEL --prompt FILE [--branches 1..8]" }
+            }
+            0u8
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            }
+        }
+    }
+}

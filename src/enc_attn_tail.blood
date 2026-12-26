@@ -1,0 +1,74 @@
+/// Encoders for private-tail and causal prefill attention kernels (SWA FP16 ring & Global INT4 q4_gs32_zpf16).
+namespace bcpp
+
+@derive(Copy)
+pub struct AttnTailPipes {
+    priv tail_swa: Pipe
+    priv tail_q4: Pipe
+    priv prefill_swa: Pipe
+    priv prefill_q4: Pipe
+}
+
+priv const ATTN_TAIL_THREADS: u32 = 128
+
+pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    AttnTailPipes {
+        tail_swa: g.pipeline("attn_tail_swa_b${s.rows}_rq${ATTN_RQ}_d${s.head_dim}", c)?,
+        tail_q4: g.pipeline("attn_tail_q4_b${s.rows}_rq${ATTN_RQ}_d${s.head_dim}", c)?,
+        prefill_swa: g.pipeline("attn_prefill_swa_rq${ATTN_RQ}_d${s.head_dim}", c)?,
+        prefill_q4: g.pipeline("attn_prefill_q4_rq${ATTN_RQ}_d${s.head_dim}", c)?,
+    }
+}
+
+pub fn AttnTailPipes.enc_tail_swa(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At, tail_len: At) needs { GpuSys } fails { GpuError } {
+    let gx = s.heads / ATTN_RQ
+    e.pipe(p.tail_swa)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, part_o.buf, part_o.off)?
+    e.buf(4, part_ms.buf, part_ms.off)?
+    e.params(5, a.words())?
+    e.buf(6, tail_len.buf, tail_len.off)?
+    e.dispatch([gx, s.rows, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
+}
+
+pub fn AttnTailPipes.enc_tail_q4(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At, tail_len: At) needs { GpuSys } fails { GpuError } {
+    let gx = s.heads / ATTN_RQ
+    e.pipe(p.tail_q4)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, part_o.buf, part_o.off)?
+    e.buf(4, part_ms.buf, part_ms.off)?
+    e.params(5, a.words())?
+    e.buf(6, tail_len.buf, tail_len.off)?
+    e.dispatch([gx, s.rows, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
+}
+
+pub fn AttnTailPipes.enc_prefill_swa(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    if n == 0 { return }
+    let gx = s.heads / ATTN_RQ
+    e.pipe(p.prefill_swa)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, a.words())?
+    e.params(5, [n])?
+    e.dispatch([gx, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
+}
+
+pub fn AttnTailPipes.enc_prefill_q4(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    if n == 0 { return }
+    let gx = s.heads / ATTN_RQ
+    e.pipe(p.prefill_q4)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, a.words())?
+    e.params(5, [n])?
+    e.dispatch([gx, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
+}

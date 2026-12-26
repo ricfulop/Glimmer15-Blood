@@ -1,0 +1,21 @@
+# Model weights (hosted on Hugging Face: https://huggingface.co/ric-fulop/MIT-CBA-Glimmer15-Blood)
+*.gguf
+gguf/
+models/
+
+# Build & runtime artifacts
+/blood_cpp
+*.o
+*.metallib
+*.air
+*.glmkv
+*.dfkv
+.blood/
+target/
+build/
+
+# OS & Python cache
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -1,0 +1,1045 @@
+/// Localhost OpenAI-compatible HTTP/1.1 + SSE inference server for Muse Glimmer 1.5.
+/// Endpoints:
+///   GET  /health
+///   GET  /v1/models
+///   POST /v1/chat/completions  (streaming SSE + non-streaming JSON, reasoning_effort, atem tools, on-demand vision)
+namespace bcpp
+
+pub struct ServeConfig {
+    pub model_path: str
+    pub mmproj_path: str
+    pub dflash_path: str
+    pub dflash_draft: u32
+    pub model_name: str
+    pub host: str
+    pub port: u16
+    pub max_prefix: u32
+    pub max_tail: u32
+    pub max_batch: u32
+    pub prefix_cache_slots: u32
+    pub prefix_cache_dir: str
+}
+
+priv struct PrefixSlot {
+    tokens: Vec<u32>
+    path: str
+    df_path: str
+    last_used: u64
+    valid: bool
+}
+
+priv struct PrefixCache {
+    active_tokens: Vec<u32>
+    slots: Vec<PrefixSlot>
+    clock: u64
+    dir: str
+    max_slots: u32
+}
+
+priv fn PrefixCache.new(max_slots: u32, dir: str) -> PrefixCache {
+    let slots: Vec<PrefixSlot> = []
+    for i in 0u32..max_slots {
+        slots.push(PrefixSlot {
+            tokens: [],
+            path: "$dir/slot_$i.glmkv",
+            df_path: "$dir/slot_$i.dfkv",
+            last_used: 0,
+            valid: false,
+        })
+    }
+    PrefixCache { active_tokens: [], slots: slots, clock: 0, dir: dir.clone(), max_slots: max_slots }
+}
+
+priv fn common_prefix_len(a: [u32], b: [u32]) -> u32 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < lim && a[i] == b[i] { i += 1 }
+    i.to_u32()
+}
+
+/// Longest common prefix across a batch of tokenized prompts, capped so every prompt keeps >= 1 suffix token.
+priv fn batch_common_prefix(seqs: [Vec<u32>]) -> u32 {
+    if seqs.is_empty() { return 0 }
+    let min_len = seqs[0].len()
+    for i in 1u64..seqs.len() {
+        if seqs[i].len() < min_len { min_len = seqs[i].len() }
+    }
+    if min_len <= 1 { return 0 }
+    let lcp = (min_len - 1).to_u32()
+    for i in 1u64..seqs.len() {
+        let c = common_prefix_len(seqs[0], seqs[i])
+        if c < lcp { lcp = c }
+    }
+    lcp
+}
+
+/// True when a saved prefix of `saved_len` tokens can safely be rolled back to `lcp` tokens
+/// without having overwritten SWA ring-buffer entries needed by `[lcp - swa_win, lcp)`.
+priv fn can_reuse_prefix(saved_len: u32, lcp: u32, cap_p_swa: u32, swa_win: u32) -> bool {
+    if lcp == 0 || lcp > saved_len { return false }
+    if saved_len == lcp { return true }
+    if swa_win == 0 || saved_len <= cap_p_swa { return true }
+    let headroom = if cap_p_swa > swa_win { cap_p_swa - swa_win } else { 0u32 }
+    (saved_len - lcp) <= headroom
+}
+
+priv fn PrefixCache.save_active(mut pc: PrefixCache, gr: Graph, mut dfs: Vec<DFlash>) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if pc.max_slots == 0 || pc.active_tokens.len() < 64 { return }
+    let alen = pc.active_tokens.len().to_u32()
+    // Skip if an identical slot already exists; just bump its LRU timestamp.
+    for i in 0u64..pc.slots.len() {
+        if pc.slots[i].valid && pc.slots[i].tokens.len().to_u32() == alen && common_prefix_len(pc.slots[i].tokens, pc.active_tokens) == alen {
+            pc.clock += 1
+            pc.slots[i].last_used = pc.clock
+            return
+        }
+    }
+    // Pick an empty slot or the least-recently-used slot.
+    let victim: u64 = 0
+    let best_ts: u64 = 18_446_744_073_709_551_615u64
+    for i in 0u64..pc.slots.len() {
+        if !pc.slots[i].valid {
+            victim = i
+            break
+        }
+        if pc.slots[i].last_used < best_ts {
+            best_ts = pc.slots[i].last_used
+            victim = i
+        }
+    }
+    try { std.sys.Fs.make_dir_all(pc.dir)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot create prefix cache dir ${pc.dir}" }
+    }
+    let path = pc.slots[victim].path.clone()
+    gr.save_prefix(path)?
+    if !dfs.is_empty() {
+        let df_path = pc.slots[victim].df_path.clone()
+        dfs[0].save_ctx(df_path)?
+    }
+    pc.clock += 1
+    pc.slots[victim].tokens = pc.active_tokens.clone()
+    pc.slots[victim].last_used = pc.clock
+    pc.slots[victim].valid = true
+}
+
+priv struct HttpReq {
+    method: str
+    path: str
+    body: str
+}
+
+priv fn send_all(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { GpuError } {
+    try { std.sys.Net.send(fd, std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "socket send failed" }
+    }
+}
+
+priv fn parse_content_length(hdr: str) -> u64 {
+    for line in hdr.lines() {
+        let low = line.trim()
+        if low.starts_with("Content-Length:") || low.starts_with("content-length:") || low.starts_with("CONTENT-LENGTH:") {
+            let v = low[15..low.len()].trim()
+            return std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        }
+    }
+    0
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<HttpReq> needs { std.sys.Net } fails { GpuError } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let hdr_end: u64 = 0
+    let found_hdr = false
+    while !found_hdr {
+        let n = try { std.sys.Net.recv(fd, mut buf)? } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { return .None }
+        let s = buf.to_str() catch { std.Malformed { .. } => return .None }
+        let pos = s.find("\r\n\r\n") catch { NotFound { .. } => s.len() }
+        if pos < s.len() {
+            hdr_end = pos + 4
+            found_hdr = true
+        }
+        if buf.len() > 65536 && !found_hdr { return .None }
+    }
+    let cur = buf.to_str() catch { std.Malformed { .. } => return .None }
+    let hdr = cur[0..hdr_end].clone()
+    let clen = parse_content_length(hdr)
+    while buf.len() < hdr_end + clen {
+        let n = try { std.sys.Net.recv(fd, mut buf)? } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+    }
+    let full = buf.to_str() catch { std.Malformed { .. } => return .None }
+    let first_line_end = hdr.find("\r\n") catch { NotFound { .. } => hdr.len() }
+    let first_line = hdr[0..first_line_end].clone()
+    let toks = first_line.split(" ")
+    if toks.len() < 2 { return .None }
+    let body = if hdr_end <= full.len() { full[hdr_end..full.len()].clone() } else { "" }
+    .Some(HttpReq { method: toks[0].clone(), path: toks[1].clone(), body: body })
+}
+
+priv fn send_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } fails { GpuError } {
+    let resp = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    send_all(fd, resp)?
+}
+
+priv fn send_sse_headers(fd: std.os.Fd) needs { std.sys.Net } fails { GpuError } {
+    send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?
+}
+
+priv fn send_sse_chunk(fd: std.os.Fd, model_name: str, reasoning_delta: str, content_delta: str, finish_reason: str) needs { std.sys.Net } fails { GpuError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", "chatcmpl-glimmer-blood")
+    w.field_str("object", "chat.completion.chunk")
+    w.field_u64("created", 1766678400)
+    w.field_str("model", model_name)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("delta")
+    w.begin_object()
+    if !reasoning_delta.is_empty() { w.field_str("reasoning_content", reasoning_delta) }
+    if !content_delta.is_empty() { w.field_str("content", content_delta) }
+    w.end_object()
+    if finish_reason.is_empty() { w.field_null("finish_reason") } else { w.field_str("finish_reason", finish_reason) }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let line = "data: ${w.finish()}\n\n"
+    send_all(fd, line)?
+}
+
+priv fn send_sse_tool_calls(fd: std.os.Fd, model_name: str, calls: [ToolCall]) needs { std.sys.Net } fails { GpuError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", "chatcmpl-glimmer-blood")
+    w.field_str("object", "chat.completion.chunk")
+    w.field_u64("created", 1766678400)
+    w.field_str("model", model_name)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("delta")
+    w.begin_object()
+    w.key("tool_calls")
+    w.begin_array()
+    for i in 0u64..calls.len() {
+        let tc = calls[i]
+        w.begin_object()
+        w.field_u64("index", i)
+        w.field_str("id", tc.id)
+        w.field_str("type", "function")
+        w.key("function")
+        w.begin_object()
+        w.field_str("name", tc.name)
+        w.field_str("arguments", tc.arguments)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.field_str("finish_reason", "tool_calls")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    send_all(fd, "data: ${w.finish()}\n\n")?
+}
+
+priv fn send_sse_usage(fd: std.os.Fd, model_name: str, prompt_toks: u64, cached_toks: u64, comp_toks: u64) needs { std.sys.Net } fails { GpuError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", "chatcmpl-glimmer-blood")
+    w.field_str("object", "chat.completion.chunk")
+    w.field_u64("created", 1766678400)
+    w.field_str("model", model_name)
+    w.key("choices")
+    w.begin_array()
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_toks)
+    w.field_u64("completion_tokens", comp_toks)
+    w.field_u64("total_tokens", prompt_toks + comp_toks)
+    w.key("prompt_tokens_details")
+    w.begin_object()
+    w.field_u64("cached_tokens", cached_toks)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    send_all(fd, "data: ${w.finish()}\n\n")?
+}
+
+priv fn build_completion_json(model_name: str, p: AssistantParser, prompt_toks: u64, cached_toks: u64, comp_toks: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", "chatcmpl-glimmer-blood")
+    w.field_str("object", "chat.completion")
+    w.field_u64("created", 1766678400)
+    w.field_str("model", model_name)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    if !p.reasoning.is_empty() { w.field_str("reasoning_content", p.reasoning) }
+    w.field_str("content", p.content)
+    if !p.tool_calls.is_empty() {
+        w.key("tool_calls")
+        w.begin_array()
+        for tc in p.tool_calls {
+            w.begin_object()
+            w.field_str("id", tc.id)
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", tc.name)
+            w.field_str("arguments", tc.arguments)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    let fr = if !p.tool_calls.is_empty() { "tool_calls" } else { "stop" }
+    w.field_str("finish_reason", fr)
+    w.end_object()
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_toks)
+    w.field_u64("completion_tokens", comp_toks)
+    w.field_u64("total_tokens", prompt_toks + comp_toks)
+    w.key("prompt_tokens_details")
+    w.begin_object()
+    w.field_u64("cached_tokens", cached_toks)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Loads or prefills `prefill_ids` into `gr` (reusing active GPU KV or 8-slot Disk Prefix LRU),
+/// returning the number of cached/reused tokens.
+priv fn prefill_text_with_lru(mut gr: Graph, mut pc: PrefixCache, mut dfs: Vec<DFlash>, prefill_ids: [u32]) -> u32 needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let c = gr.config
+    let use_df = !dfs.is_empty()
+    let swa_cap_eff = if use_df { dfs[0].config.swa_window } else { gr.cap_p_swa }
+    let want_len = prefill_ids.len().to_u32()
+    if want_len == 0 {
+        let active_len = pc.active_tokens.len().to_u32()
+        if active_len >= 64 { pc.save_active(gr, mut dfs)? }
+        gr.reset_prefix()
+        if use_df { dfs[0].reset() }
+        pc.active_tokens = []
+        return 0
+    }
+
+    // 1. Check active GPU prefix KV.
+    let active_len = pc.active_tokens.len().to_u32()
+    let raw_active_lcp = common_prefix_len(pc.active_tokens, prefill_ids)
+    let active_lcp = if can_reuse_prefix(active_len, raw_active_lcp, swa_cap_eff, c.swa_window) { raw_active_lcp } else { 0u32 }
+
+    // 2. Check disk LRU slots for a longer reusable prefix.
+    let best_slot_idx: u64 = pc.slots.len()
+    let best_slot_lcp: u32 = 0
+    for i in 0u64..pc.slots.len() {
+        if !pc.slots[i].valid { continue }
+        let slen = pc.slots[i].tokens.len().to_u32()
+        let lcp = common_prefix_len(pc.slots[i].tokens, prefill_ids)
+        if lcp > best_slot_lcp && can_reuse_prefix(slen, lcp, swa_cap_eff, c.swa_window) {
+            best_slot_lcp = lcp
+            best_slot_idx = i
+        }
+    }
+
+    let reused: u32 = 0
+    if best_slot_lcp > active_lcp && best_slot_idx < pc.slots.len() {
+        pc.save_active(gr, mut dfs)?
+        let t_ld0 = std.perf.now_ns()
+        let _plen = gr.load_prefix(pc.slots[best_slot_idx].path)?
+        if use_df {
+            let _clen = dfs[0].load_ctx(pc.slots[best_slot_idx].df_path)?
+            dfs[0].ctx_len = best_slot_lcp
+        }
+        let t_ld1 = std.perf.now_ns()
+        gr.prefix_len = best_slot_lcp
+        reused = best_slot_lcp
+        pc.clock += 1
+        pc.slots[best_slot_idx].last_used = pc.clock
+        std.sys.Stdio.eprintln("prefix-lru: loaded slot $best_slot_idx ($reused/$want_len toks) in ${ms(t_ld1 - t_ld0)} ms")
+    } else if active_lcp > 0 {
+        if use_df { dfs[0].flush_pending()? }
+        if active_len >= 64 && active_lcp < active_len {
+            pc.save_active(gr, mut dfs)?
+        }
+        gr.prefix_len = active_lcp
+        if use_df { dfs[0].ctx_len = active_lcp }
+        reused = active_lcp
+    } else {
+        if active_len >= 64 { pc.save_active(gr, mut dfs)? }
+        gr.reset_prefix()
+        if use_df { dfs[0].reset() }
+    }
+
+    if reused < want_len {
+        if use_df {
+            gr.prefill_tap(prefill_ids[reused.to_u64()..prefill_ids.len()], mut dfs[0])?
+        } else {
+            gr.prefill(prefill_ids[reused.to_u64()..prefill_ids.len()])?
+        }
+    }
+    pc.active_tokens = []
+    for id in prefill_ids { pc.active_tokens.push(id) }
+    if want_len >= 128 && want_len - reused >= 64 {
+        pc.save_active(gr, mut dfs)?
+    }
+    reused
+}
+
+/// Prefills a rendered multimodal `ChatPrompt` into `gr`, returning `(total_prompt_tokens, cached_tokens, last_token_id)`.
+/// For text-only requests, reuses active GPU prefix KV or an 8-slot disk-backed LRU snapshot (zero extra RAM).
+/// Any image parts are encoded ON DEMAND via `vision_encode_bytes` (releasing all 1.6 GB of `mmproj`
+/// Metal buffers immediately before prefilling the LLM!).
+priv fn prefill_chat_prompt(g: Gpu, mut gr: Graph, mut pc: PrefixCache, mut vc: VisionCache, mut dfs: Vec<DFlash>, tok: Tokenizer, cfg: ServeConfig, cp: ChatPrompt) -> (u32, u32, u32) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let c = gr.config
+    let use_df = !dfs.is_empty()
+    let has_images = false
+    for part in cp.parts {
+        if part is PromptPart.ImageBase64 { .. } || part is PromptPart.ImageFile { .. } {
+            has_images = true
+        }
+    }
+
+    // Fast path for text-only requests: active GPU KV reuse + 8-slot disk LRU prefix cache.
+    if !has_images {
+        let all_ids: Vec<u32> = []
+        let first_text = true
+        for part in cp.parts {
+            if part is PromptPart.Text { text } {
+                let ids = tok.encode(text, first_text && c.add_bos)
+                first_text = false
+                for id in ids { all_ids.push(id) }
+            }
+        }
+        if all_ids.is_empty() { fail GpuError { message: "rendered prompt is empty" } }
+        let np = all_ids.len()
+        let last_tok = all_ids[np - 1]
+        let reused = prefill_text_with_lru(mut gr, mut pc, mut dfs, all_ids[0..np - 1])?
+        return (np.to_u32(), reused, last_tok)
+    }
+
+    // Multimodal path: preserve any active text prefix to LRU first, then run on-demand vision + prefill.
+    pc.save_active(gr, mut dfs)?
+    gr.reset_prefix()
+    if use_df { dfs[0].reset() }
+    pc.active_tokens = []
+    let total_toks: u32 = 0
+    // First, encode any images on demand before touching LLM prefill.
+    let img_embds: Vec<VisionEmbed> = []
+    for part in cp.parts {
+        match part {
+            PromptPart.ImageBase64 { b64 } => {
+                if cfg.mmproj_path.is_empty() {
+                    fail GpuError { message: "request contains an image, but server was started without --mmproj" }
+                }
+                let clean = b64.replace("\n", "").replace("\r", "").replace(" ", "")
+                let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(clean), std.enc.Base64.Standard)? } catch {
+                    std.Malformed { .. } => fail GpuError { message: "invalid base64 image payload" }
+                }
+                let (ve, hit) = vc.get_or_encode_bytes(g, cfg.mmproj_path, raw)?
+                if hit {
+                    std.sys.Stdio.eprintln("vision-cache: HIT ${ve.orig_w}x${ve.orig_h} -> ${ve.n_out} toks in 0.000 ms (0 B GPU spike, hits=${vc.hits})")
+                } else {
+                    std.sys.Stdio.eprintln("vision: ${ve.orig_w}x${ve.orig_h} -> ${ve.n_out} toks in ${ms(ve.encode_ns)} ms (GPU alloc ${ve.alloc_before} -> peak ${ve.alloc_peak} -> after ${ve.alloc_after})")
+                }
+                img_embds.push(ve)
+            }
+            PromptPart.ImageFile { path } => {
+                if cfg.mmproj_path.is_empty() {
+                    fail GpuError { message: "request contains an image, but server was started without --mmproj" }
+                }
+                let (ve, hit) = vc.get_or_encode_file(g, cfg.mmproj_path, path)?
+                if hit {
+                    std.sys.Stdio.eprintln("vision-cache: HIT ${ve.orig_w}x${ve.orig_h} -> ${ve.n_out} toks in 0.000 ms (0 B GPU spike, hits=${vc.hits})")
+                } else {
+                    std.sys.Stdio.eprintln("vision: ${ve.orig_w}x${ve.orig_h} -> ${ve.n_out} toks in ${ms(ve.encode_ns)} ms (GPU alloc ${ve.alloc_before} -> peak ${ve.alloc_peak} -> after ${ve.alloc_after})")
+                }
+                img_embds.push(ve)
+            }
+            PromptPart.Text { .. } => {}
+        }
+    }
+
+    // Build chunks: text chunks + image embedding chunks, keeping the final token for decode step 0.
+    let first_text = true
+    let img_idx: u64 = 0
+    let pending: Vec<u32> = []
+    for part in cp.parts {
+        match part {
+            PromptPart.Text { text } => {
+                let ids = tok.encode(text, first_text && c.add_bos)
+                first_text = false
+                for id in ids { pending.push(id) }
+            }
+            PromptPart.ImageBase64 { .. } => {
+                if first_text && c.add_bos {
+                    pending.push(c.bos)
+                    first_text = false
+                }
+                pending.push(c.image_start)
+                if !pending.is_empty() {
+                    if use_df { gr.prefill_tap(pending, mut dfs[0])? } else { gr.prefill(pending)? }
+                    total_toks += pending.len().to_u32()
+                    pending.clear()
+                }
+                let n_out = img_embds[img_idx].n_out
+                if use_df { gr.prefill_embds_tap(img_embds[img_idx].data, mut dfs[0])? } else { gr.prefill_embds(img_embds[img_idx].data)? }
+                total_toks += n_out
+                img_idx += 1
+                pending.push(c.image_end)
+            }
+            PromptPart.ImageFile { .. } => {
+                if first_text && c.add_bos {
+                    pending.push(c.bos)
+                    first_text = false
+                }
+                pending.push(c.image_start)
+                if !pending.is_empty() {
+                    if use_df { gr.prefill_tap(pending, mut dfs[0])? } else { gr.prefill(pending)? }
+                    total_toks += pending.len().to_u32()
+                    pending.clear()
+                }
+                let n_out = img_embds[img_idx].n_out
+                if use_df { gr.prefill_embds_tap(img_embds[img_idx].data, mut dfs[0])? } else { gr.prefill_embds(img_embds[img_idx].data)? }
+                total_toks += n_out
+                img_idx += 1
+                pending.push(c.image_end)
+            }
+        }
+    }
+    if pending.is_empty() { fail GpuError { message: "rendered prompt is empty" } }
+    let np = pending.len()
+    if np > 1 {
+        if use_df { gr.prefill_tap(pending[0..np - 1], mut dfs[0])? } else { gr.prefill(pending[0..np - 1])? }
+        total_toks += (np - 1).to_u32()
+    }
+    let last_tok = pending[np - 1]
+    total_toks += 1
+    (total_toks, 0u32, last_tok)
+}
+
+priv struct ParsedChat {
+    stream: bool
+    max_tokens: u64
+    sp: SampleParams
+    cp: ChatPrompt
+    has_images: bool
+    all_ids: Vec<u32>
+}
+
+/// Reads an HTTP request on `fd`. Answers `/health`, `/v1/models`, 400/404 immediately and returns `.None`;
+/// for valid `POST /v1/chat/completions`, returns `.Some(ParsedChat)` leaving `fd` open for inference.
+priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: ServeConfig) -> Option<ParsedChat> needs { std.sys.Net } fails { GpuError } {
+    let .Some(req) = read_http_request(fd)? else { return .None }
+
+    if req.method == "GET" && (req.path == "/health" || req.path == "/") {
+        send_json(fd, "200 OK", "{\"status\": \"ok\"}")?
+        return .None
+    }
+    if req.method == "GET" && req.path == "/v1/models" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("object", "list")
+        w.key("data")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("id", cfg.model_name)
+        w.field_str("object", "model")
+        w.field_u64("created", 1766678400)
+        w.field_str("owned_by", "glimmer-blood")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        send_json(fd, "200 OK", w.finish())?
+        return .None
+    }
+    if req.method != "POST" || req.path != "/v1/chat/completions" {
+        send_json(fd, "404 Not Found", "{\"error\": {\"message\": \"not found\"}}")?
+        return .None
+    }
+
+    let root = std.json.Value.parse(req.body) catch {
+        std.json.Bad { .. } => {
+            send_json(fd, "400 Bad Request", "{\"error\": {\"message\": \"invalid JSON body\"}}")?
+            return .None
+        }
+    }
+    let .Some(messages) = root.get_view("messages") else {
+        send_json(fd, "400 Bad Request", "{\"error\": {\"message\": \"missing messages\"}}")?
+        return .None
+    }
+    let stream = if root.get_view("stream") is .Some(sv) { sv.as_bool() ?? false } else { false }
+    let max_tokens_u64 = if root.get_view("max_tokens") is .Some(mv) {
+        mv.as_u64() ?? 512
+    } else if root.get_view("max_completion_tokens") is .Some(mv) {
+        mv.as_u64() ?? 512
+    } else { 512 }
+    let temp = if root.get_view("temperature") is .Some(tv) { (tv.as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
+    let top_p = if root.get_view("top_p") is .Some(pv) { (pv.as_f64() ?? 0.95).to_f32() } else { 0.95f32 }
+    let top_k = if root.get_view("top_k") is .Some(kv) { (kv.as_u64() ?? 40).to_u32() } else { 40u32 }
+    let effort = if root.get_view("reasoning_effort") is .Some(ev) { ev.as_str() ?? "xhigh" } else { "xhigh" }
+    let sp = if temp <= 0.0f32 { SampleParams.greedy() } else { SampleParams { temperature: temp, top_p: top_p, top_k: top_k } }
+
+    let cp = render_chat_prompt(messages, root.get_view("tools"), effort)
+    let has_images = false
+    for part in cp.parts {
+        if part is PromptPart.ImageBase64 { .. } || part is PromptPart.ImageFile { .. } {
+            has_images = true
+        }
+    }
+    let all_ids: Vec<u32> = []
+    if !has_images {
+        let first_text = true
+        for part in cp.parts {
+            if part is PromptPart.Text { text } {
+                let ids = tok.encode(text, first_text && c.add_bos)
+                first_text = false
+                for id in ids { all_ids.push(id) }
+            }
+        }
+    }
+    .Some(ParsedChat {
+        stream: stream,
+        max_tokens: max_tokens_u64,
+        sp: sp,
+        cp: cp,
+        has_images: has_images,
+        all_ids: all_ids,
+    })
+}
+
+priv fn close_all_fds(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move fds {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Drains immediately available queued connections from `listener` (non-blocking) up to `max_total`.
+priv fn drain_nonblocking(listener: std.os.Fd, mut q_fds: Vec<std.os.Fd>, mut q_reqs: Vec<ParsedChat>, max_total: u64, tok: Tokenizer, c: Config, cfg: ServeConfig) needs { std.sys.Net, std.sys.Stdio } {
+    let _nb = try std.sys.Net.set_nonblocking(listener, true)
+    while q_reqs.len() < max_total {
+        let client = try { std.sys.Net.accept(listener)? } catch {
+            std.sys.IoError { .. } => break
+        }
+        let _bl = try std.sys.Net.set_nonblocking(client, false)
+        let parsed = try { parse_incoming_chat(client, tok, c, cfg)? } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("parse error: $message")
+                .None
+            }
+        }
+        match parsed {
+            .Some(pc) => {
+                q_fds.push(move client)
+                q_reqs.push(move pc)
+            }
+            .None => {
+                std.sys.Net.close_quiet(move client)
+            }
+        }
+    }
+    let _bl2 = try std.sys.Net.set_nonblocking(listener, false)
+}
+
+/// Runs 2..=max_batch concurrent text-only chat completions simultaneously in one shared-prefix
+/// `r8`/`r16` continuous-batch Metal decode loop, streaming SSE chunks live to every client and
+/// closing each client's write side the instant its own sequence finishes!
+priv fn run_batched_chat(fds: [std.os.Fd], reqs: [ParsedChat], mut gr: Graph, mut pc: PrefixCache, mut dfs: Vec<DFlash>, tok: Tokenizer, cfg: ServeConfig, mut sm: Sampler) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Net } fails { GpuError } {
+    let k = reqs.len()
+    let c = gr.config
+    let t0 = std.perf.now_ns()
+
+    let seqs: Vec<Vec<u32>> = [reqs[a].all_ids.clone() for a in 0u64..k]
+    let shared_lcp = batch_common_prefix(seqs)
+    let reused: u32 = if shared_lcp > 0 {
+        prefill_text_with_lru(mut gr, mut pc, mut dfs, seqs[0][0..shared_lcp.to_u64()])?
+    } else {
+        if pc.active_tokens.len() >= 64 { pc.save_active(gr, mut dfs)? }
+        gr.reset_prefix()
+        if !dfs.is_empty() { dfs[0].reset() }
+        pc.active_tokens = []
+        0u32
+    }
+
+    let suffixes: Vec<Vec<u32>> = []
+    let max_toks: Vec<u32> = []
+    let parsers: Vec<AssistantParser> = []
+    let comp_toks: Vec<u64> = []
+    let done: Vec<bool> = []
+    let last_tok: Vec<u32> = []
+    let feed_tok: Vec<u32> = []
+    let feed_pos: Vec<u32> = []
+    let feed_tail: Vec<u32> = []
+
+    for a in 0u64..k {
+        let suf: Vec<u32> = seqs[a][shared_lcp.to_u64()..seqs[a].len()].to_vec()
+        let sl = suf.len().to_u32()
+        let avail = if gr.cap_t > sl { gr.cap_t - sl } else { 1u32 }
+        let mt = if reqs[a].max_tokens.to_u32() > avail { avail } else { reqs[a].max_tokens.to_u32() }
+        suffixes.push(suf)
+        max_toks.push(mt)
+        parsers.push(AssistantParser.new())
+        comp_toks.push(0)
+        done.push(mt == 0)
+        last_tok.push(0)
+        feed_tok.push(0)
+        feed_pos.push(0)
+        feed_tail.push(1)
+        if reqs[a].stream {
+            let _ok = try send_sse_headers(fds[a])
+        }
+    }
+
+    let step: u32 = 0
+    while true {
+        let any_alive = false
+        for a in 0u64..k {
+            if !done[a] { any_alive = true }
+        }
+        if !any_alive { break }
+
+        for a in 0u64..k {
+            if done[a] { continue }
+            let sl = suffixes[a].len().to_u32()
+            feed_tok[a] = if step < sl { suffixes[a][step.to_u64()] } else { last_tok[a] }
+            feed_pos[a] = shared_lcp + step
+            feed_tail[a] = step + 1
+        }
+        let out_ids = gr.decode_step(feed_tok, feed_pos, feed_tail, k.to_u32())?
+
+        for a in 0u64..k {
+            if done[a] { continue }
+            let sl = suffixes[a].len().to_u32()
+            if step + 1 < sl { continue }
+            let sp = reqs[a].sp
+            let next_id: u32 = if sp.temperature <= 0.0f32 || sp.top_k == 1 {
+                out_ids[a]
+            } else {
+                let logits = gr.read_logits(a.to_u32())?
+                sm.sample(logits, sp)
+            }
+            comp_toks[a] += 1
+            last_tok[a] = next_id
+            let delta = parsers[a].push_token(next_id, tok.token_bytes(next_id), c)
+            let stream_ok = true
+            if reqs[a].stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
+                stream_ok = try { send_sse_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content, "")?; true } catch { GpuError { .. } => false }
+            }
+            if !stream_ok || is_eog(c, next_id) || comp_toks[a].to_u32() >= max_toks[a] {
+                done[a] = true
+                let fin = parsers[a].finish()
+                if reqs[a].stream {
+                    if stream_ok {
+                        if !fin.reasoning.is_empty() || !fin.content.is_empty() {
+                            let _e1 = try send_sse_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content, "")
+                        }
+                        if !parsers[a].tool_calls.is_empty() {
+                            let _e2 = try send_sse_tool_calls(fds[a], cfg.model_name, parsers[a].tool_calls)
+                        } else {
+                            let _e3 = try send_sse_chunk(fds[a], cfg.model_name, "", "", "stop")
+                        }
+                        let _e4 = try send_sse_usage(fds[a], cfg.model_name, seqs[a].len(), reused.to_u64(), comp_toks[a])
+                        let _e5 = try send_all(fds[a], "data: [DONE]\n\n")
+                    }
+                } else {
+                    let body = build_completion_json(cfg.model_name, parsers[a], seqs[a].len(), reused.to_u64(), comp_toks[a])
+                    let _e6 = try send_json(fds[a], "200 OK", body)
+                }
+                let _sw = try std.sys.Net.shutdown_write(fds[a])
+            }
+        }
+        step += 1
+    }
+
+    let t1 = std.perf.now_ns()
+    let tot_comp: u64 = 0
+    for n in comp_toks { tot_comp += n }
+    let secs = (t1 - t0).to_f64() / 1_000_000_000.0
+    let agg_tps = if secs > 0.0 { tot_comp.to_f64() / secs } else { 0.0 }
+    std.sys.Stdio.eprintln("batch: clients=$k shared_prefix=$shared_lcp cached=$reused steps=$step total_comp=$tot_comp time=${ms(t1 - t0)} ms (${agg_tps} tok/s agg) gpu_alloc=${gr.g.info(2) / 1048576} MiB")
+}
+
+/// Runs the OpenAI-compatible localhost HTTP/SSE server loop with solo DFlash-2 fast path
+/// AND multi-client shared-prefix continuous batching (`--max-batch 2..16`).
+pub fn serve(cfg: ServeConfig) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, cfg.model_path)?
+    let tok = Tokenizer.from_head(m.head)?
+    let use_df = !cfg.dflash_path.is_empty()
+    let max_batch = if cfg.max_batch == 0 { 1u32 } else if cfg.max_batch > 16 { 16u32 } else { cfg.max_batch }
+    let cap_p = if use_df { cfg.max_prefix + cfg.max_tail } else { cfg.max_prefix }
+    let cap_t = if use_df && max_batch == 1 { 16u32 } else { cfg.max_tail }
+    let gr = Graph.open(g, m, cap_p, cap_t, max_batch)?
+    defer gr.release()
+
+    let dfs: Vec<DFlash> = []
+    if use_df {
+        let df = DFlash.open(g, cfg.dflash_path, m.config, cfg.dflash_draft)?
+        dfs.push(df)
+    }
+
+    let ip = std.sys.Ipv4Addr.parse(cfg.host) catch {
+        std.Malformed { .. } => fail GpuError { message: "invalid IPv4 host ${cfg.host}" }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: ip, port: cfg.port }
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot listen on ${cfg.host}:${cfg.port}" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let sm = Sampler.from_os()
+    let pc = PrefixCache.new(cfg.prefix_cache_slots, cfg.prefix_cache_dir)
+    let vc = VisionCache.new(16)
+    let df_kv = if use_df { dfs[0].kv_bytes() } else { 0u64 }
+    let df_desc = if use_df { "${cfg.dflash_path} (n_draft=${dfs[0].n_draft})" } else { "disabled" }
+    std.sys.Stdio.eprintln("glimmer-blood server listening on http://${cfg.host}:${cfg.port} | model=${cfg.model_name} | max_prefix=${cfg.max_prefix} | max_tail=${cfg.max_tail} | max_batch=$max_batch | kv=${(gr.kv_bytes() + df_kv) / 1048576} MiB | gpu_alloc=${g.info(2) / 1048576} MiB | lru_slots=${cfg.prefix_cache_slots} | dflash=$df_desc | mmproj=${if cfg.mmproj_path.is_empty() { "disabled" } else { cfg.mmproj_path }}")
+
+    let q_fds: Vec<std.os.Fd> = []
+    defer close_all_fds(move q_fds)
+    let q_reqs: Vec<ParsedChat> = []
+
+    while true {
+        if q_reqs.is_empty() {
+            let client = try { std.sys.Net.accept(listener)? } catch {
+                std.sys.IoError { .. } => continue
+            }
+            let parsed = try { parse_incoming_chat(client, tok, m.config, cfg)? } catch {
+                GpuError { message } => {
+                    std.sys.Stdio.eprintln("request error: $message")
+                    let _e = try send_json(client, "500 Internal Server Error", "{\"error\": {\"message\": ${json_escape_str(message)}}}")
+                    .None
+                }
+            }
+            match parsed {
+                .Some(req) => {
+                    q_fds.push(move client)
+                    q_reqs.push(move req)
+                }
+                .None => {
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+            }
+            // Brief 8ms coalescing window when batching is enabled so bursty concurrent clients land in one r8/r16 wave.
+            if max_batch > 1 && !q_reqs[0].has_images {
+                drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg)
+                if q_reqs.len() < max_batch.to_u64() {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 8_000_000i64 })
+                    drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg)
+                }
+            }
+        } else if max_batch > 1 {
+            drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg)
+        }
+
+        // Partition ready requests: take up to `max_batch` text-only requests whose suffixes fit `gr.cap_t`.
+        let batch_fds: Vec<std.os.Fd> = []
+        let batch_reqs: Vec<ParsedChat> = []
+        let take_batch = max_batch > 1 && q_reqs.len() >= 2 && !q_reqs[0].has_images
+        if take_batch {
+            let keep_fds: Vec<std.os.Fd> = []
+            let keep_reqs: Vec<ParsedChat> = []
+            let cand_seqs: Vec<Vec<u32>> = []
+            for r in q_reqs {
+                if !r.has_images && !r.all_ids.is_empty() && cand_seqs.len() < max_batch.to_u64() {
+                    cand_seqs.push(r.all_ids.clone())
+                }
+            }
+            let est_lcp = batch_common_prefix(cand_seqs)
+            let taken: u64 = 0
+            while !q_reqs.is_empty() {
+                let fd = try { q_fds.remove(0)? } catch { std.NotFound { .. } => break }
+                let req = try { q_reqs.remove(0)? } catch { std.NotFound { .. } => { std.sys.Net.close_quiet(move fd); break } }
+                let fits = !req.has_images && !req.all_ids.is_empty() && taken < max_batch.to_u64() && (req.all_ids.len().to_u32() - est_lcp + 1) <= gr.cap_t
+                if fits {
+                    batch_fds.push(move fd)
+                    batch_reqs.push(move req)
+                    taken += 1
+                } else {
+                    keep_fds.push(move fd)
+                    keep_reqs.push(move req)
+                }
+            }
+            for fd in move keep_fds { q_fds.push(move fd) }
+            q_reqs = move keep_reqs
+        }
+
+        if batch_reqs.len() >= 2 {
+            let _ok = try {
+                run_batched_chat(batch_fds, batch_reqs, mut gr, mut pc, mut dfs, tok, cfg, mut sm)?
+                true
+            } catch {
+                GpuError { message } => {
+                    std.sys.Stdio.eprintln("batch error: $message")
+                    for fd in batch_fds {
+                        let _e = try send_json(fd, "500 Internal Server Error", "{\"error\": {\"message\": ${json_escape_str(message)}}}")
+                    }
+                    false
+                }
+            }
+            close_all_fds(move batch_fds)
+        } else {
+            // Put any single candidate back or pop the front request for the ultra-fast solo DFlash-2 path.
+            for fd in move batch_fds { q_fds.push(move fd) }
+            for req in move batch_reqs { q_reqs.push(move req) }
+            let client = try { q_fds.remove(0)? } catch { std.NotFound { .. } => continue }
+            let req = try { q_reqs.remove(0)? } catch { std.NotFound { .. } => { std.sys.Net.close_quiet(move client); continue } }
+            let _ok = try {
+                run_solo_chat(client, req, g, mut gr, mut pc, mut vc, mut dfs, tok, cfg, mut sm)?
+                true
+            } catch {
+                GpuError { message } => {
+                    std.sys.Stdio.eprintln("request error: $message")
+                    let _e = try send_json(client, "500 Internal Server Error", "{\"error\": {\"message\": ${json_escape_str(message)}}}")
+                    false
+                }
+            }
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+}
+
+priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut pc: PrefixCache, mut vc: VisionCache, mut dfs: Vec<DFlash>, tok: Tokenizer, cfg: ServeConfig, mut sm: Sampler) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Net } fails { GpuError } {
+    let stream = req.stream
+    let max_tokens_u64 = req.max_tokens
+    let sp = req.sp
+    let (prompt_toks, cached_toks, cur_tok) = prefill_chat_prompt(g, mut gr, mut pc, mut vc, mut dfs, tok, cfg, req.cp)?
+
+    let use_df = !dfs.is_empty()
+    let cap_avail = if use_df {
+        if gr.cap_p > gr.prefix_len + 1 { gr.cap_p - gr.prefix_len - 1 } else { 1u32 }
+    } else {
+        gr.cap_t - 1
+    }
+    let max_tokens = if max_tokens_u64.to_u32() > cap_avail { cap_avail } else { max_tokens_u64.to_u32() }
+
+    let parser = AssistantParser.new()
+    let comp_toks: u64 = 0
+    if stream { send_sse_headers(fd)? }
+
+    let c = gr.config
+    let df_cycles: u64 = 0
+    if use_df {
+        let greedy = sp.temperature <= 0.0f32 || sp.top_k == 1
+        let track_active = !pc.active_tokens.is_empty() && pc.active_tokens.len().to_u32() == gr.prefix_len
+        let pos0 = gr.prefix_len
+        let (am0, lg0) = gr.verify_block([cur_tok], dfs[0], !greedy, false)?
+        gr.prefix_len = pos0 + 1
+        dfs[0].ingest_ctx(1, pos0)?
+        if track_active { pc.active_tokens.push(cur_tok) }
+
+        let first_id = if greedy { am0[0] } else { sm.sample(lg0, sp) }
+        if max_tokens > 0 {
+            comp_toks += 1
+            let delta0 = parser.push_token(first_id, tok.token_bytes(first_id), c)
+            if stream && (!delta0.reasoning.is_empty() || !delta0.content.is_empty()) {
+                send_sse_chunk(fd, cfg.model_name, delta0.reasoning, delta0.content, "")?
+            }
+            if !is_eog(c, first_id) {
+                let anchor = first_id
+                while comp_toks.to_u32() < max_tokens {
+                    let rem = max_tokens - comp_toks.to_u32()
+                    let cyc = dflash_cycle(mut gr, mut dfs[0], anchor, rem, sp, mut sm, false)?
+                    df_cycles += 1
+                    if track_active {
+                        pc.active_tokens.push(anchor)
+                        for k in 0u32..cyc.n_accepted {
+                            pc.active_tokens.push(cyc.emitted[k.to_u64()])
+                        }
+                    }
+                    let stop = for next_id in cyc.emitted {
+                        comp_toks += 1
+                        let delta = parser.push_token(next_id, tok.token_bytes(next_id), c)
+                        if stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
+                            send_sse_chunk(fd, cfg.model_name, delta.reasoning, delta.content, "")?
+                        }
+                        if is_eog(c, next_id) || comp_toks.to_u32() >= max_tokens { break true }
+                    } else {
+                        false
+                    }
+                    if stop { break }
+                    anchor = cyc.next_anchor
+                }
+            }
+        }
+    } else {
+        let cur = cur_tok
+        for step in 0u32..max_tokens {
+            let next_id: u32 = if sp.temperature <= 0.0f32 || sp.top_k == 1 {
+                let ids = gr.decode_step([cur], [gr.prefix_len + step], [step + 1], 1)?
+                ids[0]
+            } else {
+                let logits = gr.decode_logits_one(cur, gr.prefix_len + step, step + 1)?
+                sm.sample(logits, sp)
+            }
+            comp_toks += 1
+            let delta = parser.push_token(next_id, tok.token_bytes(next_id), c)
+            if stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
+                send_sse_chunk(fd, cfg.model_name, delta.reasoning, delta.content, "")?
+            }
+            if is_eog(c, next_id) { break }
+            cur = next_id
+        }
+    }
+    let fin = parser.finish()
+    if stream && (!fin.reasoning.is_empty() || !fin.content.is_empty()) {
+        send_sse_chunk(fd, cfg.model_name, fin.reasoning, fin.content, "")?
+    }
+    if use_df && df_cycles > 0 {
+        let mean_acc = (comp_toks - 1).to_f64() / df_cycles.to_f64()
+        std.sys.Stdio.eprintln("req: prompt=${prompt_toks} cached=${cached_toks} comp=${comp_toks} dflash_cycles=${df_cycles} mean_acc=$mean_acc tools=${parser.tool_calls.len()} gpu_alloc=${g.info(2) / 1048576} MiB")
+    } else {
+        std.sys.Stdio.eprintln("req: prompt=${prompt_toks} cached=${cached_toks} comp=${comp_toks} tools=${parser.tool_calls.len()} gpu_alloc=${g.info(2) / 1048576} MiB")
+    }
+
+    if stream {
+        if !parser.tool_calls.is_empty() {
+            send_sse_tool_calls(fd, cfg.model_name, parser.tool_calls)?
+        } else {
+            send_sse_chunk(fd, cfg.model_name, "", "", "stop")?
+        }
+        send_sse_usage(fd, cfg.model_name, prompt_toks.to_u64(), cached_toks.to_u64(), comp_toks)?
+        send_all(fd, "data: [DONE]\n\n")?
+    } else {
+        let body = build_completion_json(cfg.model_name, parser, prompt_toks.to_u64(), cached_toks.to_u64(), comp_toks)
+        send_json(fd, "200 OK", body)?
+    }
+}
+
+test "prefix LRU helpers honor SWA ring headroom" {
+    assert common_prefix_len([1u32, 2, 3, 4], [1u32, 2, 3, 9]) == 3
+    assert common_prefix_len([1u32, 2], [9u32, 2]) == 0
+    // Exact extension always valid even past SWA window
+    assert can_reuse_prefix(4000, 4000, 2560, 2048)
+    // Rollback within cap_p_swa (no wrap yet) is always valid
+    assert can_reuse_prefix(2000, 500, 2560, 2048)
+    // Rollback past wrap within headroom (2560 - 2048 = 512) is valid
+    assert can_reuse_prefix(3000, 2500, 2560, 2048)
+    // Rollback past wrap exceeding headroom (600 > 512) is rejected safely
+    assert !can_reuse_prefix(3000, 2400, 2560, 2048)
+}
+
+test "batch_common_prefix computes shared prefix while preserving private suffixes" {
+    assert batch_common_prefix([[1u32, 2, 3, 10], [1u32, 2, 3, 20], [1u32, 2, 3, 30, 31]]) == 3
+    // Identical prompts keep at least 1 suffix token so every slot has a token to feed.
+    assert batch_common_prefix([[1u32, 2, 3], [1u32, 2, 3]]) == 2
+    // Disjoint prompts fall back to 0 shared prefix.
+    assert batch_common_prefix([[1u32, 2], [9u32, 8]]) == 0
+}

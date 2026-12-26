@@ -1,0 +1,83 @@
+/// Encoders for the quantized prefill matrix kernels (all 15 GGML types).
+namespace bcpp
+
+priv const PRE_R: u32 = 64
+priv const PRE_O: u32 = 64
+priv const PRE_THREADS: u32 = 256
+
+@derive(Copy)
+pub struct MatmulPrePipes {
+    priv f32_p: Pipe
+    priv f16_p: Pipe
+    priv bf16: Pipe
+    priv q4_0: Pipe
+    priv q4_1: Pipe
+    priv q8_0: Pipe
+    priv iq4_nl: Pipe
+    priv q2_k: Pipe
+    priv q3_k: Pipe
+    priv q4_k: Pipe
+    priv q5_k: Pipe
+    priv q6_k: Pipe
+    priv iq3_xxs: Pipe
+    priv iq3_s: Pipe
+    priv iq2_s: Pipe
+}
+
+pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    MatmulPrePipes {
+        f32_p: g.pipeline("mul_mm_pre_f32", c)?,
+        f16_p: g.pipeline("mul_mm_pre_f16", c)?,
+        bf16: g.pipeline("mul_mm_pre_bf16", c)?,
+        q4_0: g.pipeline("mul_mm_pre_q4_0", c)?,
+        q4_1: g.pipeline("mul_mm_pre_q4_1", c)?,
+        q8_0: g.pipeline("mul_mm_pre_q8_0", c)?,
+        iq4_nl: g.pipeline("mul_mm_pre_iq4_nl", c)?,
+        q2_k: g.pipeline("mul_mm_pre_q2_K", c)?,
+        q3_k: g.pipeline("mul_mm_pre_q3_K", c)?,
+        q4_k: g.pipeline("mul_mm_pre_q4_K", c)?,
+        q5_k: g.pipeline("mul_mm_pre_q5_K", c)?,
+        q6_k: g.pipeline("mul_mm_pre_q6_K", c)?,
+        iq3_xxs: g.pipeline("mul_mm_pre_iq3_xxs", c)?,
+        iq3_s: g.pipeline("mul_mm_pre_iq3_s", c)?,
+        iq2_s: g.pipeline("mul_mm_pre_iq2_s", c)?,
+    }
+}
+
+pub fn MatmulPrePipes.release(p: MatmulPrePipes) needs { GpuSys } {
+    for pp in [p.f32_p, p.f16_p, p.bf16, p.q4_0, p.q4_1, p.q8_0, p.iq4_nl, p.q2_k, p.q3_k, p.q4_k, p.q5_k, p.q6_k, p.iq3_xxs, p.iq3_s, p.iq2_s] {
+        pp.release()
+    }
+}
+
+/// y [n_rows, t.n_out] = x [n_rows, t.n_in] times the transpose of weight `t`, for 1 to 4096 rows.
+pub fn MatmulPrePipes.enc(p: MatmulPrePipes, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    let pipe = match t.ggml_type {
+        0 => p.f32_p
+        1 => p.f16_p
+        2 => p.q4_0
+        3 => p.q4_1
+        8 => p.q8_0
+        10 => p.q2_k
+        11 => p.q3_k
+        12 => p.q4_k
+        13 => p.q5_k
+        14 => p.q6_k
+        18 => p.iq3_xxs
+        20 => p.iq4_nl
+        21 => p.iq3_s
+        22 => p.iq2_s
+        30 => p.bf16
+        _ => fail GpuError { message: "unsupported prefill weight type ${t.ggml_type}" }
+    }
+    let block = if t.ggml_type >= 10 && t.ggml_type <= 23 && t.ggml_type != 20 { 256u32 } else { 32u32 }
+    if n_rows == 0 || n_rows > 4096 { fail GpuError { message: "mul_mm_pre takes 1 to 4096 rows, got $n_rows" } }
+    if t.n_in % block != 0 { fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" } }
+    e.pipe(pipe)?
+    e.buf(0, w, t.off)?
+    e.buf(1, x.buf, x.off)?
+    e.buf(2, y.buf, y.off)?
+    e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
+    e.dispatch([(t.n_out + PRE_O - 1) / PRE_O, (n_rows + PRE_R - 1) / PRE_R, 1u32], [PRE_THREADS, 1u32, 1u32])?
+}

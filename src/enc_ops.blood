@@ -1,0 +1,213 @@
+/// Encoders for the Muse Glimmer 1.5 small kernels in `ops.metal`.
+namespace bcpp
+
+@derive(Copy)
+pub struct OpsPipes {
+    priv embed_q4_k: Pipe
+    priv embed_q5_k: Pipe
+    priv embed_q6_k: Pipe
+    priv embed_q8_0: Pipe
+    priv embed_bf16: Pipe
+    priv embed_f16: Pipe
+    priv embed_f32: Pipe
+    priv rms_norm_noweight: Pipe
+    priv rms_norm: Pipe
+    priv post_norm_add: Pipe
+    priv add_rms_norm: Pipe
+    priv qk_rms_norm: Pipe
+    priv rope_q: Pipe
+    priv kv_store: Pipe
+    priv kv_store_q4: Pipe
+    priv mul_sigmoid: Pipe
+    priv swiglu: Pipe
+    priv add: Pipe
+    priv scale_softcap: Pipe
+    priv argmax: Pipe
+}
+
+pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    OpsPipes {
+        embed_q4_k: g.pipeline("embed_q4_K", c)?,
+        embed_q5_k: g.pipeline("embed_q5_K", c)?,
+        embed_q6_k: g.pipeline("embed_q6_K", c)?,
+        embed_q8_0: g.pipeline("embed_q8_0", c)?,
+        embed_bf16: g.pipeline("embed_bf16", c)?,
+        embed_f16: g.pipeline("embed_f16", c)?,
+        embed_f32: g.pipeline("embed_f32", c)?,
+        rms_norm_noweight: g.pipeline("rms_norm_noweight", c)?,
+        rms_norm: g.pipeline("rms_norm", c)?,
+        post_norm_add: g.pipeline("post_norm_add", c)?,
+        add_rms_norm: g.pipeline("add_rms_norm", c)?,
+        qk_rms_norm: g.pipeline("qk_rms_norm", c)?,
+        rope_q: g.pipeline("rope_q", c)?,
+        kv_store: g.pipeline("kv_store", c)?,
+        kv_store_q4: g.pipeline("kv_store_q4", c)?,
+        mul_sigmoid: g.pipeline("mul_sigmoid", c)?,
+        swiglu: g.pipeline("swiglu", c)?,
+        add: g.pipeline("add", c)?,
+        scale_softcap: g.pipeline("scale_softcap", c)?,
+        argmax: g.pipeline("argmax", c)?,
+    }
+}
+
+/// out[i] = row `tokens[i]` of `token_embd`, as float [n, t.n_in].
+pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    let pipe = match t.ggml_type {
+        0 => p.embed_f32
+        1 => p.embed_f16
+        8 => p.embed_q8_0
+        12 => p.embed_q4_k
+        13 => p.embed_q5_k
+        14 => p.embed_q6_k
+        30 => p.embed_bf16
+        _ => fail GpuError { message: "enc_embed: unsupported token_embd type ${t.ggml_type}" }
+    }
+    e.pipe(pipe)?
+    e.buf(0, tokens.buf, tokens.off)?
+    e.buf(1, w, t.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [t.n_in, n, t.row_bytes])?
+    e.dispatch([(t.n_in + 255) / 256, n, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Weightless RMSNorm: out [n, n_embd] = rms_norm(x [n, n_embd], eps). Safe in-place (out == x).
+pub fn OpsPipes.enc_rms_norm_noweight(p: OpsPipes, e: Enc, x: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.rms_norm_noweight)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, out.buf, out.off)?
+    e.params(2, [n, n_embd, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// out [n, n_embd] = rms_norm(x [n, n_embd]) * w [n_embd].
+pub fn OpsPipes.enc_rms_norm(p: OpsPipes, e: Enc, x: At, w: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.rms_norm)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, w.buf, w.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [n, n_embd, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Fused post-norm + residual add: x[row] += rms_norm(res[row], eps) * w_post.
+pub fn OpsPipes.enc_post_norm_add(p: OpsPipes, e: Enc, x: At, res: At, w_post: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.post_norm_add)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, res.buf, res.off)?
+    e.buf(2, w_post.buf, w_post.off)?
+    e.params(3, [n, n_embd, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Fused x += res; out = rms_norm(x) * w.
+pub fn OpsPipes.enc_add_rms_norm(p: OpsPipes, e: Enc, x: At, res: At, w: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.add_rms_norm)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, res.buf, res.off)?
+    e.buf(2, w.buf, w.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [n, n_embd, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Per-head QK RMSNorm in-place: x [n, n_heads, head_dim] *= rsqrt(mean(x^2)+eps) * w [head_dim].
+pub fn OpsPipes.enc_qk_rms_norm(p: OpsPipes, e: Enc, x: At, w: At, n: u32, n_heads: u32, head_dim: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.qk_rms_norm)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, w.buf, w.off)?
+    e.params(2, [n, n_heads, head_dim, eps.to_bits()])?
+    e.dispatch([n_heads, n, 1u32], [32u32, 1u32, 1u32])?
+}
+
+/// q_out [n, s.heads, s.head_dim] = q_in rotated by pos[i] * inv_freq, neighboring pairs.
+pub fn OpsPipes.enc_rope_q(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, inv_freq: At, pos: At, n: u32) needs { GpuSys } fails { GpuError } {
+    let pairs = s.heads * s.head_dim / 2
+    e.pipe(p.rope_q)?
+    e.buf(0, q_in.buf, q_in.off)?
+    e.buf(1, q_out.buf, q_out.off)?
+    e.buf(2, inv_freq.buf, inv_freq.off)?
+    e.buf(3, pos.buf, pos.off)?
+    e.params(4, [n, s.heads, s.head_dim, 0u32])?
+    e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
+}
+
+/// FP16 KV store (for SWA ring buffers). `row_base` and `head_stride` are in `half` elements.
+pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
+    let pairs = s.kv_heads * s.head_dim / 2
+    e.pipe(p.kv_store)?
+    e.buf(0, k.buf, k.off)?
+    e.buf(1, v.buf, v.off)?
+    e.buf(2, k_cache.buf, k_cache.off)?
+    e.buf(3, v_cache.buf, v_cache.off)?
+    e.buf(4, inv_freq.buf, inv_freq.off)?
+    e.buf(5, pos.buf, pos.off)?
+    e.buf(6, row_base.buf, row_base.off)?
+    e.params(7, [n, s.kv_heads, s.head_dim, head_stride])?
+    e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
+}
+
+/// Asymmetric INT4 (q4_gs32_zpf16) KV store for Global layers. `row_base` and `head_stride` are in BYTES.
+pub fn OpsPipes.enc_kv_store_q4(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride_bytes: u32) needs { GpuSys } fails { GpuError } {
+    let n_groups = s.kv_heads * (s.head_dim / 32)
+    e.pipe(p.kv_store_q4)?
+    e.buf(0, k.buf, k.off)?
+    e.buf(1, v.buf, v.off)?
+    e.buf(2, k_cache.buf, k_cache.off)?
+    e.buf(3, v_cache.buf, v_cache.off)?
+    e.buf(4, inv_freq.buf, inv_freq.off)?
+    e.buf(5, pos.buf, pos.off)?
+    e.buf(6, row_base.buf, row_base.off)?
+    e.params(7, [n, s.kv_heads, s.head_dim, head_stride_bytes])?
+    e.dispatch([n_groups, n, 1u32], [32u32, 1u32, 1u32])?
+}
+
+/// In-place attention output gate: att[i] *= sigmoid(gate[i]) for `count` elements (float4).
+pub fn OpsPipes.enc_mul_sigmoid(p: OpsPipes, e: Enc, att: At, gate: At, count: u32) needs { GpuSys } fails { GpuError } {
+    let n4 = count / 4
+    e.pipe(p.mul_sigmoid)?
+    e.buf(0, att.buf, att.off)?
+    e.buf(1, gate.buf, gate.off)?
+    e.params(2, [count, 1u32, 0u32])?
+    e.dispatch([(n4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// out[i] = silu(gate[i]) * up[i] for `count` elements (float4 vectorized).
+pub fn OpsPipes.enc_swiglu(p: OpsPipes, e: Enc, gate: At, up: At, out: At, count: u32) needs { GpuSys } fails { GpuError } {
+    let n4 = count / 4
+    e.pipe(p.swiglu)?
+    e.buf(0, gate.buf, gate.off)?
+    e.buf(1, up.buf, up.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [count, 1u32, 0u32])?
+    e.dispatch([(n4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// out[i] = a[i] + b[i] for `count` elements (float4 vectorized).
+pub fn OpsPipes.enc_add(p: OpsPipes, e: Enc, a: At, b: At, out: At, count: u32) needs { GpuSys } fails { GpuError } {
+    let n4 = count / 4
+    e.pipe(p.add)?
+    e.buf(0, a.buf, a.off)?
+    e.buf(1, b.buf, b.off)?
+    e.buf(2, out.buf, out.off)?
+    e.params(3, [count, 1u32, 0u32])?
+    e.dispatch([(n4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// In-place logit scaling + optional tanh softcap for `count` elements (float4).
+pub fn OpsPipes.enc_scale_softcap(p: OpsPipes, e: Enc, logits: At, count: u32, scale: f32, softcap: f32) needs { GpuSys } fails { GpuError } {
+    let n4 = count / 4
+    e.pipe(p.scale_softcap)?
+    e.buf(0, logits.buf, logits.off)?
+    e.params(1, [count, scale.to_bits(), softcap.to_bits(), 0u32])?
+    e.dispatch([(n4 + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// tokens[i] = the lowest index of the largest value in row `i` of logits [n_rows, n_vocab].
+pub fn OpsPipes.enc_argmax(p: OpsPipes, e: Enc, logits: At, tokens: At, n_rows: u32, n_vocab: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.argmax)?
+    e.buf(0, logits.buf, logits.off)?
+    e.buf(1, tokens.buf, tokens.off)?
+    e.params(2, [n_vocab, n_rows, 0u32])?
+    e.dispatch([n_rows, 1u32, 1u32], [1024u32, 1u32, 1u32])?
+}

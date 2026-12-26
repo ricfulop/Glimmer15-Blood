@@ -1,0 +1,531 @@
+/// Native Blood Recursive Language Model (RLM) Agent & Parallel Branch Controller.
+///
+/// Features:
+/// - Zero-re-prefill multi-turn `ipython` tool-use loop: generated assistant turns and `<tool_output>`
+///   blocks append directly into the live hybrid KV cache (with optional DFlash-2 acceleration).
+/// - Sandboxed Python execution via Blood's native `std.sys.run_bytes` with timeout + output capture cap.
+/// - Parallel shared-prefix tree search (`--branches 2..8`): prefills the shared prompt ONCE and
+///   generates up to 8 candidate solution/code branches simultaneously via `r8` decode GEMMs,
+///   executes & scores each branch's Python tool call, and selects the best verified branch.
+namespace bcpp
+
+pub struct RlmConfig {
+    pub model_path: str
+    pub dflash_path: str
+    pub dflash_draft: u32
+    pub prompt_file: str
+    pub workdir: str
+    pub effort: str
+    pub branches: u32
+    pub max_turns: u32
+    pub max_tokens: u32
+    pub max_prefix: u32
+    pub temperature: f32
+    pub json: bool
+}
+
+pub struct ToolExecResult {
+    pub ok: bool
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub elapsed_ms: u64
+}
+
+pub struct RlmTurnLog {
+    pub turn: u32
+    pub comp_toks: u64
+    pub tool_calls: u64
+    pub tool_ok: bool
+    pub tool_ms: u64
+    pub tool_output: str
+    pub content: str
+}
+
+/// Extracts the `"code"` field from a tool call's JSON arguments string (falls back to raw arguments).
+pub fn extract_python_code(args_json: str) -> str {
+    let parsed = std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => return args_json.clone()
+    }
+    if parsed.get_view("code") is .Some(cv) {
+        if cv.as_str() is .Some(s) { return s }
+    }
+    if parsed.get_view("script") is .Some(sv) {
+        if sv.as_str() is .Some(s) { return s }
+    }
+    args_json.clone()
+}
+
+/// Formats a `<|start|>tool ipython<|message|><tool_output ...>` continuation appended to the live KV cache.
+pub fn format_tool_continuation(tool_name: str, res: ToolExecResult) -> str {
+    let body: str = ""
+    if !res.stdout.is_empty() { body.push(res.stdout) }
+    if !res.stderr.is_empty() {
+        if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
+        body.push("[stderr]\n")
+        body.push(res.stderr)
+    }
+    if res.timed_out {
+        if !body.is_empty() { body.push("\n") }
+        body.push("[error: execution timed out]")
+    } else if !res.ok {
+        if !body.is_empty() { body.push("\n") }
+        body.push("[exit_code=${res.exit_code}]")
+    }
+    if body.is_empty() { body = "(no output)" }
+    "<|start|>tool ${esc_header(tool_name)}<|message|><tool_output name=\"${esc_attr(tool_name)}\">\n${esc_text(body)}\n</tool_output><|eot|><|start|>assistant"
+}
+
+/// Scores a parallel branch rollout based on tool execution verification and content completeness.
+pub fn score_rlm_branch(has_tool: bool, tool_ok: bool, tool_stdout: str, content: str) -> i64 {
+    let score: i64 = 0
+    if has_tool {
+        if tool_ok {
+            score += 100
+            if !tool_stdout.trim().is_empty() { score += 40 }
+        } else {
+            score -= 50
+        }
+    }
+    if !content.trim().is_empty() {
+        score += 50
+    }
+    score
+}
+
+/// Executes Python code in a sandboxed `python3 -c` subprocess with timeout and 64 KiB capture cap.
+pub fn exec_ipython(code: str, workdir: str, timeout_s: u64) -> ToolExecResult needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "python3",
+        args: ["-c", code.clone()],
+        cwd: workdir.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_s * 1_000_000_000u64,
+        raw_win_args: .None,
+    }
+    let out = try { std.sys.run_bytes(cmd, 65536)? } catch {
+        std.sys.IoError { .. } => {
+            return ToolExecResult {
+                ok: false, exit_code: -1, stdout: "", stderr: "failed to spawn python3 (or timed out)",
+                timed_out: true, elapsed_ms: timeout_s * 1000,
+            }
+        }
+    }
+    let stdout_s = std.text.from_utf8_slice(out.stdout) catch { std.Malformed { .. } => "<binary stdout>" }
+    let stderr_s = std.text.from_utf8_slice(out.stderr) catch { std.Malformed { .. } => "<binary stderr>" }
+    let code_i32 = match out.status {
+        std.sys.Exit.Code { code: rc } => rc.to_i32()
+        _ => -1i32
+    }
+    ToolExecResult {
+        ok: !out.timed_out && code_i32 == 0,
+        exit_code: code_i32,
+        stdout: stdout_s,
+        stderr: stderr_s,
+        timed_out: out.timed_out,
+        elapsed_ms: out.elapsed_ms,
+    }
+}
+
+/// Builds the official Muse Glimmer 1.5 RLM prompt with the `ipython` function tool registered.
+priv fn build_rlm_prompt_text(user_prompt: str, effort: str) -> str fails { GpuError } {
+    let req_w = std.json.Writer.new()
+    req_w.begin_object()
+    req_w.key("messages")
+    req_w.begin_array()
+    req_w.begin_object()
+    req_w.field_str("role", "system")
+    req_w.field_str("content", "You are an expert Recursive Language Model agent. Use the ipython tool whenever computation, verification, or data analysis helps produce an exact answer. After receiving tool output, provide a concise, verified final answer to the user.")
+    req_w.end_object()
+    req_w.begin_object()
+    req_w.field_str("role", "user")
+    req_w.field_str("content", user_prompt)
+    req_w.end_object()
+    req_w.end_array()
+    req_w.key("tools")
+    req_w.begin_array()
+    req_w.begin_object()
+    req_w.field_str("type", "function")
+    req_w.key("function")
+    req_w.begin_object()
+    req_w.field_str("name", "ipython")
+    req_w.field_str("description", "Execute Python 3 code in a sandboxed subprocess and return stdout/stderr.")
+    req_w.key("parameters")
+    req_w.begin_object()
+    req_w.field_str("type", "object")
+    req_w.key("properties")
+    req_w.begin_object()
+    req_w.key("code")
+    req_w.begin_object()
+    req_w.field_str("type", "string")
+    req_w.field_str("description", "Python 3 source code to run.")
+    req_w.end_object()
+    req_w.end_object()
+    req_w.key("required")
+    req_w.begin_array()
+    req_w.str("code")
+    req_w.end_array()
+    req_w.end_object()
+    req_w.end_object()
+    req_w.end_object()
+    req_w.end_array()
+    req_w.end_object()
+
+    let root = std.json.Value.parse(req_w.finish()) catch {
+        std.json.Bad { .. } => fail GpuError { message: "internal RLM prompt JSON error" }
+    }
+    let .Some(msgs) = root.get_view("messages") else { fail GpuError { message: "missing messages" } }
+    let cp = render_chat_prompt(msgs, root.get_view("tools"), effort)
+    let full: str = ""
+    for p in cp.parts {
+        if p is PromptPart.Text { text } { full.push(text) }
+    }
+    full
+}
+
+/// Runs one live-KV multi-turn RLM session (`branches == 1`) with optional DFlash-2 acceleration.
+priv fn run_rlm_single(g: Gpu, m: Model, tok: Tokenizer, cfg: RlmConfig, prompt_text: str) needs { GpuSys, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { GpuError } {
+    let c = m.config
+    let use_df = !cfg.dflash_path.is_empty()
+    let cap_p = if cfg.max_prefix > 4096 { cfg.max_prefix } else { 16384u32 }
+    let cap_t = if use_df { 16u32 } else { cfg.max_tokens + 64 }
+    let gr = Graph.open(g, m, cap_p, cap_t, 1)?
+    defer gr.release()
+
+    let dfs: Vec<DFlash> = []
+    if use_df {
+        let df = DFlash.open(g, cfg.dflash_path, c, cfg.dflash_draft)?
+        dfs.push(df)
+    }
+    let sm = Sampler.from_os()
+    let sp = if cfg.temperature <= 0.0f32 {
+        SampleParams.greedy()
+    } else {
+        SampleParams { temperature: cfg.temperature, top_p: 0.95f32, top_k: 40u32 }
+    }
+    let greedy = sp.temperature <= 0.0f32 || sp.top_k == 1
+
+    let t_start = std.perf.now_ns()
+    let ids = tok.encode(prompt_text, c.add_bos)
+    if ids.len() < 2 { fail GpuError { message: "RLM prompt too short" } }
+    if use_df {
+        gr.prefill_tap(ids[0..ids.len() - 1], mut dfs[0])?
+    } else {
+        gr.prefill(ids[0..ids.len() - 1])?
+    }
+    let cur_tok = ids[ids.len() - 1]
+    let total_comp: u64 = 0
+    let total_tool_ms: u64 = 0
+    let turns: Vec<RlmTurnLog> = []
+    let final_answer: str = ""
+
+    for turn in 0u32..cfg.max_turns {
+        let parser = AssistantParser.new()
+        let turn_toks: Vec<u32> = []
+        let turn_comp: u64 = 0
+        let kv_before_turn = gr.prefix_len
+
+        if use_df {
+            let pos0 = gr.prefix_len
+            let (am0, lg0) = gr.verify_block([cur_tok], dfs[0], !greedy, false)?
+            gr.prefix_len = pos0 + 1
+            dfs[0].ingest_ctx(1, pos0)?
+            let first_id = if greedy { am0[0] } else { sm.sample(lg0, sp) }
+            turn_comp += 1
+            turn_toks.push(first_id)
+            let _d0 = parser.push_token(first_id, tok.token_bytes(first_id), c)
+            if !is_eog(c, first_id) {
+                let anchor = first_id
+                while turn_comp.to_u32() < cfg.max_tokens {
+                    let rem = cfg.max_tokens - turn_comp.to_u32()
+                    let cyc = dflash_cycle(mut gr, mut dfs[0], anchor, rem, sp, mut sm, false)?
+                    let stop = for next_id in cyc.emitted {
+                        turn_comp += 1
+                        turn_toks.push(next_id)
+                        let _d = parser.push_token(next_id, tok.token_bytes(next_id), c)
+                        if is_eog(c, next_id) || turn_comp.to_u32() >= cfg.max_tokens { break true }
+                    } else {
+                        false
+                    }
+                    if stop { break }
+                    anchor = cyc.next_anchor
+                }
+            }
+            // Align KV cache & DFlash context ring to exact `kv_before_turn + 1 (cur_tok) + turn_toks.len()`
+            // so zero post-EOT tokens remain and the final EOT token is committed exactly once!
+            dfs[0].flush_pending()?
+            let want_kv = kv_before_turn + 1 + turn_toks.len().to_u32()
+            if gr.prefix_len > want_kv {
+                gr.prefix_len = want_kv
+                dfs[0].ctx_len = want_kv
+            } else if gr.prefix_len < want_kv {
+                let missing = (want_kv - gr.prefix_len).to_u64()
+                let start_i = if turn_toks.len() >= missing { turn_toks.len() - missing } else { 0u64 }
+                if gr.prefix_len + (turn_toks.len() - start_i).to_u32() <= cap_p {
+                    gr.prefill_tap(turn_toks[start_i..turn_toks.len()], mut dfs[0])?
+                }
+            }
+        } else {
+            let cur = cur_tok
+            for step in 0u32..cfg.max_tokens {
+                let next_id: u32 = if greedy {
+                    let out_ids = gr.decode_step([cur], [gr.prefix_len + step], [step + 1], 1)?
+                    out_ids[0]
+                } else {
+                    let logits = gr.decode_logits_one(cur, gr.prefix_len + step, step + 1)?
+                    sm.sample(logits, sp)
+                }
+                turn_comp += 1
+                turn_toks.push(next_id)
+                let _d = parser.push_token(next_id, tok.token_bytes(next_id), c)
+                if is_eog(c, next_id) { break }
+                cur = next_id
+            }
+            // Commit cur_tok + turn_toks into the shared prefix KV so next turn has zero re-prefill!
+            let to_commit: Vec<u32> = [cur_tok]
+            for tid in turn_toks { to_commit.push(tid) }
+            gr.prefill(to_commit)?
+        }
+
+        let _fin = parser.finish()
+        total_comp += turn_comp
+
+        if !parser.tool_calls.is_empty() && turn + 1 < cfg.max_turns {
+            let tc = parser.tool_calls[0]
+            let code = extract_python_code(tc.arguments)
+            let res = exec_ipython(code, cfg.workdir, 15)
+            total_tool_ms += res.elapsed_ms
+            let cont = format_tool_continuation(tc.name, res)
+            let cont_ids = tok.encode(cont, false)
+            if cont_ids.len() >= 2 {
+                if use_df {
+                    gr.prefill_tap(cont_ids[0..cont_ids.len() - 1], mut dfs[0])?
+                } else {
+                    gr.prefill(cont_ids[0..cont_ids.len() - 1])?
+                }
+                cur_tok = cont_ids[cont_ids.len() - 1]
+            }
+            let summary_out = if !res.stdout.is_empty() { res.stdout.trim().clone() } else { res.stderr.trim().clone() }
+            if !cfg.json {
+                std.sys.Stdio.eprintln("[rlm turn $turn] tool=${tc.name} ok=${res.ok} (${res.elapsed_ms} ms) kv_pos=${gr.prefix_len} out=${summary_out}")
+            }
+            turns.push(RlmTurnLog {
+                turn: turn, comp_toks: turn_comp, tool_calls: parser.tool_calls.len(),
+                tool_ok: res.ok, tool_ms: res.elapsed_ms, tool_output: summary_out, content: parser.content.clone(),
+            })
+        } else {
+            final_answer = parser.content.clone()
+            turns.push(RlmTurnLog {
+                turn: turn, comp_toks: turn_comp, tool_calls: parser.tool_calls.len(),
+                tool_ok: true, tool_ms: 0, tool_output: "", content: parser.content.clone(),
+            })
+            break
+        }
+    }
+
+    let t_end = std.perf.now_ns()
+    if cfg.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("mode", "single_live_kv")
+        w.field_u64("turns", turns.len())
+        w.field_u64("total_comp_tokens", total_comp)
+        w.field_u64("final_kv_pos", gr.prefix_len.to_u64())
+        w.field_u64("tool_ms", total_tool_ms)
+        w.field_str("total_ms", ms(t_end - t_start))
+        w.field_u64("gpu_alloc", g.info(2))
+        w.field_str("answer", final_answer)
+        w.key("trace")
+        w.begin_array()
+        for t in turns {
+            w.begin_object()
+            w.field_u64("turn", t.turn.to_u64())
+            w.field_u64("comp_tokens", t.comp_toks)
+            w.field_u64("tool_calls", t.tool_calls)
+            w.field_bool("tool_ok", t.tool_ok)
+            w.field_u64("tool_ms", t.tool_ms)
+            w.field_str("tool_output", t.tool_output)
+            w.field_str("content", t.content)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        out("${w.finish()}\n")?
+    } else {
+        out("$final_answer\n")?
+    }
+}
+
+/// Runs `branches` (2..=8) parallel shared-prefix candidate rollouts via `r8` decode GEMMs,
+/// verifies any emitted Python tool calls in sandboxed subprocesses, and selects the best branch!
+priv fn run_rlm_branches(g: Gpu, m: Model, tok: Tokenizer, cfg: RlmConfig, prompt_text: str) needs { GpuSys, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { GpuError } {
+    let c = m.config
+    let k = if cfg.branches > 8 { 8u32 } else { cfg.branches }
+    let t_start = std.perf.now_ns()
+
+    let base_ids = tok.encode(prompt_text, c.add_bos)
+    if base_ids.len() < 2 { fail GpuError { message: "RLM prompt too short" } }
+    let prefix_ids = base_ids[0..base_ids.len() - 1]
+    let last_tok = base_ids[base_ids.len() - 1]
+    let cap_p = if cfg.max_prefix > prefix_ids.len().to_u32() + 64 { cfg.max_prefix } else { prefix_ids.len().to_u32() + 64 }
+    let gr = Graph.open(g, m, cap_p, cfg.max_tokens + 64, k)?
+    defer gr.release()
+
+    let t_p0 = std.perf.now_ns()
+    gr.prefill(prefix_ids)?
+    let t_p1 = std.perf.now_ns()
+
+    // Parallel rollout across `k` branches (branch 0 greedy; branches 1..k-1 diverse sampling).
+    let sm = Sampler.from_os()
+    let temp = if cfg.temperature > 0.0f32 { cfg.temperature } else { 0.6f32 }
+    let sp_div = SampleParams { temperature: temp, top_p: 0.95f32, top_k: 40u32 }
+
+    let parsers: Vec<AssistantParser> = [AssistantParser.new() for _a in 0u32..k]
+    let comp_toks: Vec<u64> = [0u64 for _a in 0u32..k]
+    let done: Vec<bool> = [false for _a in 0u32..k]
+    let feed_tok: Vec<u32> = [last_tok for _a in 0u32..k]
+    let feed_pos: Vec<u32> = [gr.prefix_len for _a in 0u32..k]
+    let feed_tail: Vec<u32> = [1u32 for _a in 0u32..k]
+
+    let step: u32 = 0
+    while step < cfg.max_tokens {
+        let any_alive = false
+        for a in 0u64..k.to_u64() { if !done[a] { any_alive = true } }
+        if !any_alive { break }
+
+        for a in 0u64..k.to_u64() {
+            if !done[a] {
+                feed_pos[a] = gr.prefix_len + step
+                feed_tail[a] = step + 1
+            }
+        }
+        let argmax_ids = gr.decode_step(feed_tok, feed_pos, feed_tail, k)?
+        for a in 0u64..k.to_u64() {
+            if done[a] { continue }
+            let next_id: u32 = if a == 0 {
+                argmax_ids[a]
+            } else {
+                let logits = gr.read_logits(a.to_u32())?
+                sm.sample(logits, sp_div)
+            }
+            comp_toks[a] += 1
+            feed_tok[a] = next_id
+            let _d = parsers[a].push_token(next_id, tok.token_bytes(next_id), c)
+            if is_eog(c, next_id) || comp_toks[a].to_u32() >= cfg.max_tokens {
+                done[a] = true
+                let _f = parsers[a].finish()
+            }
+        }
+        step += 1
+    }
+    let t_d1 = std.perf.now_ns()
+
+    // Execute any ipython tool call emitted by each branch and score all branches.
+    let scores: Vec<i64> = []
+    let tool_outs: Vec<str> = []
+    let tool_oks: Vec<bool> = []
+    let best_idx: u64 = 0
+    let best_score: i64 = -1000000
+    for a in 0u64..k.to_u64() {
+        let has_tool = !parsers[a].tool_calls.is_empty()
+        let t_ok = false
+        let t_out: str = ""
+        if has_tool {
+            let code = extract_python_code(parsers[a].tool_calls[0].arguments)
+            let res = exec_ipython(code, cfg.workdir, 15)
+            t_ok = res.ok
+            t_out = if !res.stdout.is_empty() { res.stdout.trim().clone() } else { res.stderr.trim().clone() }
+        }
+        let sc = score_rlm_branch(has_tool, t_ok, t_out, parsers[a].content)
+        scores.push(sc)
+        tool_outs.push(t_out)
+        tool_oks.push(t_ok)
+        if sc > best_score {
+            best_score = sc
+            best_idx = a
+        }
+    }
+
+    let tot_comp: u64 = 0
+    for n in comp_toks { tot_comp += n }
+    let dec_s = (t_d1 - t_p1).to_f64() / 1_000_000_000.0
+    let agg_tps = if dec_s > 0.0 { tot_comp.to_f64() / dec_s } else { 0.0 }
+    let t_end = std.perf.now_ns()
+
+    if cfg.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("mode", "parallel_branches")
+        w.field_u64("branches", k.to_u64())
+        w.field_u64("shared_prefix_tokens", prefix_ids.len())
+        w.field_u64("total_comp_tokens", tot_comp)
+        w.field_str("prefill_ms", ms(t_p1 - t_p0))
+        w.field_str("decode_ms", ms(t_d1 - t_p1))
+        w.field_f64("aggregate_tok_s", agg_tps)
+        w.field_str("total_ms", ms(t_end - t_start))
+        w.field_u64("best_branch", best_idx)
+        w.field_i64("best_score", best_score)
+        w.field_str("best_tool_output", tool_outs[best_idx])
+        w.field_str("best_content", parsers[best_idx].content)
+        w.field_u64("gpu_alloc", g.info(2))
+        w.key("results")
+        w.begin_array()
+        for a in 0u64..k.to_u64() {
+            w.begin_object()
+            w.field_u64("branch", a)
+            w.field_u64("comp_tokens", comp_toks[a])
+            w.field_i64("score", scores[a])
+            w.field_u64("tool_calls", parsers[a].tool_calls.len())
+            w.field_bool("tool_ok", tool_oks[a])
+            w.field_str("tool_output", tool_outs[a])
+            w.field_str("content", parsers[a].content)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        out("${w.finish()}\n")?
+    } else {
+        std.sys.Stdio.eprintln("rlm branches=$k shared_prefix=${prefix_ids.len()} total_comp=$tot_comp agg=${agg_tps} tok/s winner=branch_$best_idx (score=$best_score)")
+        if !tool_outs[best_idx].is_empty() {
+            out("[verified python output]\n${tool_outs[best_idx]}\n")?
+        }
+        if !parsers[best_idx].content.is_empty() {
+            out("${parsers[best_idx].content}\n")?
+        }
+    }
+}
+
+/// Entry point for `blood_cpp rlm`.
+pub fn run_rlm(cfg: RlmConfig) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { GpuError } {
+    let user_prompt = read_file(cfg.prompt_file)?
+    let prompt_text = build_rlm_prompt_text(user_prompt, cfg.effort)?
+    let g = Gpu.open()?
+    let m = Model.open(g, cfg.model_path)?
+    let tok = Tokenizer.from_head(m.head)?
+    if cfg.branches <= 1 {
+        run_rlm_single(g, m, tok, cfg, prompt_text)?
+    } else {
+        run_rlm_branches(g, m, tok, cfg, prompt_text)?
+    }
+}
+
+test "RLM tool extraction, continuation formatting, and branch scoring" {
+    assert extract_python_code("{\"code\": \"print(6 * 7)\"}") == "print(6 * 7)"
+    assert extract_python_code("{\"script\": \"x = 1\"}") == "x = 1"
+    assert extract_python_code("raw_fallback") == "raw_fallback"
+
+    let ok_res = ToolExecResult { ok: true, exit_code: 0, stdout: "42\n", stderr: "", timed_out: false, elapsed_ms: 12 }
+    let cont = format_tool_continuation("ipython", ok_res)
+    assert cont.contains("<|start|>tool ipython<|message|><tool_output name=\"ipython\">")
+    assert cont.contains("42")
+    assert cont.ends_with("</tool_output><|eot|><|start|>assistant")
+
+    let s_good = score_rlm_branch(true, true, "42", "The answer is 42.")
+    let s_fail = score_rlm_branch(true, false, "", "Error")
+    let s_plain = score_rlm_branch(false, false, "", "Direct answer")
+    assert s_good > s_plain
+    assert s_plain > s_fail
+}

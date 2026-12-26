@@ -1,0 +1,1144 @@
+/// The Muse Glimmer 1.5 model graph:
+/// - Prefill into hybrid shared KV cache (SWA FP16 ring + Global asymmetric INT4 q4_gs32_zpf16)
+/// - Multi-agent decode step for 1, 8, or 16 rows
+/// - Direct multimodal embedding prefill (for on-demand ViT-G/14 vision embeddings)
+/// - Disk prefix KV snapshot save/load
+namespace bcpp
+
+/// Prompt tokens per prefill command buffer, the most `mul_mm_pre` takes.
+pub const PREFILL_CHUNK: u32 = 512
+
+/// Page granularity for lazily-grown Global INT4 KV cache slabs (supports 64K-256K+ with minimal idle RAM).
+pub const KV_PAGE_TOKENS: u32 = 4096
+
+/// Bytes per 32 dims in the asymmetric INT4 (`q4_gs32_zpf16`) global KV cache: half d, half m, uchar qs[16].
+pub const KV_Q4_BLK_BYTES: u32 = 20
+
+/// Magic header for disk prefix KV snapshots ("GLMKV001").
+priv const SNAPSHOT_MAGIC: u64 = 0x313030564B4D4C47u64
+priv const SNAPSHOT_HDR_BYTES: u64 = 64
+
+/// Engine state for one Muse Glimmer 1.5 model.
+/// `max_prefix` is the shared global KV capacity P, `max_tail` the private tail capacity T,
+/// `max_agents` the concurrent agent count A (1..16).
+pub struct Graph {
+    pub config: Config
+    pub max_prefix: u32
+    pub max_tail: u32
+    pub max_agents: u32
+    /// Tokens now in the shared KV cache.
+    pub prefix_len: u32
+    /// GPU time of the last command buffer, in nanoseconds.
+    pub last_gpu_ns: u64
+    /// Allocated capacities: global prefix limit, active paged global Q4 slab, SWA prefix ring, global tail, SWA tail ring.
+    pub cap_p: u32
+    pub alloc_p_q4: u32
+    pub cap_p_swa: u32
+    pub cap_t: u32
+    pub cap_t_swa: u32
+    priv g: Gpu
+    priv w: Buf
+    priv residency: Residency
+    priv q4_residency: Residency
+    priv layers: Vec<Layer>
+    priv token_embd: TensorRef
+    priv output_norm: TensorRef
+    priv output: TensorRef
+    /// Rows of the decode kernels: 1, 8 (2..8 agents), or 16 (9..16 agents).
+    priv rows: u32
+    priv shape: Shape
+    priv ops: OpsPipes
+    priv attn: AttnPipes
+    priv tail: AttnTailPipes
+    priv mm: MatmulPipes
+    priv mm_pre: MatmulPrePipes
+    priv inv_freq_global: Buf
+    priv inv_freq_swa: Buf
+    /// SWA FP16 ring KV caches: [n_swa_layers, kv_heads, cap_p_swa, head_dim] and [rows, n_swa_layers, kv_heads, cap_t_swa, head_dim].
+    priv shared_k_swa: Buf
+    priv shared_v_swa: Buf
+    priv tail_k_swa: Buf
+    priv tail_v_swa: Buf
+    /// Global INT4 (q4_gs32_zpf16) KV caches: [n_global_layers, kv_heads, cap_p, tok_bytes] and [rows, n_global_layers, kv_heads, cap_t, tok_bytes].
+    priv shared_k_q4: Buf
+    priv shared_v_q4: Buf
+    priv tail_k_q4: Buf
+    priv tail_v_q4: Buf
+    priv x: Buf
+    priv xn: Buf
+    priv q: Buf
+    priv qr: Buf
+    priv k: Buf
+    priv v: Buf
+    priv att: Buf
+    priv att_gate: Buf
+    priv o: Buf
+    priv gate: Buf
+    priv up: Buf
+    priv act: Buf
+    priv logits: Buf
+    priv part_o: Buf
+    priv part_ms: Buf
+    priv tokens: Buf
+    priv pos: Buf
+    priv row_base_swa: Buf
+    priv row_base_q4: Buf
+    priv tail_len: Buf
+    priv argmax: Buf
+    /// Reused host bytes for small input/output transfers.
+    priv io: Vec<u8>
+}
+
+/// What `Graph.debug_forward` returns for `tokens` of length `n`.
+pub struct DebugOut {
+    /// f32 [n, n_embd]: hidden state after layer 0's second post-norm residual add.
+    pub layer0: Vec<f32>
+    /// f32 [n_vocab]: final scaled + softcapped logits for the last token.
+    pub logits: Vec<f32>
+}
+
+/// End-of-generation stop check for Muse Glimmer 1.5 (EOS or EOT).
+pub fn is_eog(c: Config, t: u32) -> bool {
+    t == c.eos || (c.eot != 0 && t == c.eot)
+}
+
+priv fn at(b: Buf, off: u64) -> At { At { buf: b, off: off } }
+
+priv fn min_buf_bytes(n: u64) -> u64 { if n < 64 { 64 } else { n } }
+
+priv fn kv_q4_tok_bytes(head_dim: u32) -> u32 { (head_dim / 32) * KV_Q4_BLK_BYTES }
+
+priv fn bytes_f32(b: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0u64..(b.len() / 4) { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+priv fn make_inv_freq(g: Gpu, head_dim: u32, rope_base: f32) -> Buf needs { GpuSys } fails { GpuError } {
+    let half = head_dim.to_u64() / 2
+    let inv: Vec<u8> = Vec.with_capacity(half * 4)
+    let ln_base = std.f64.ln(rope_base.to_f64())
+    for i in 0u64..half {
+        let step = (2 * i).to_f64() / head_dim.to_f64()
+        let val = std.f64.exp(-step * ln_base)
+        inv.push_u32_le(val.to_f32().to_bits())
+    }
+    let buf = g.buffer(half * 4)?
+    buf.write(0, inv)?
+    buf
+}
+
+pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32) -> Graph needs { GpuSys } fails { GpuError } {
+    let c = m.config
+    if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
+    let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
+    let cap_p = if max_prefix > 0 { max_prefix } else { 1u32 }
+    let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
+    // SWA ring capacity: swa_window + PREFILL_CHUNK guarantees zero ring collision within any prefill chunk.
+    let swa_ring_p = c.swa_window + PREFILL_CHUNK
+    let cap_p_swa = if c.swa_window > 0 && cap_p > swa_ring_p { swa_ring_p } else { cap_p }
+    let swa_ring_t = c.swa_window + 64
+    let cap_t_swa = if c.swa_window > 0 && cap_t > swa_ring_t { swa_ring_t } else { cap_t }
+
+    let s = Shape { rows: rows, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let ops = OpsPipes.open(g, s)?
+    let attn = AttnPipes.open(g, s)?
+    let tail = AttnTailPipes.open(g, s)?
+    let mm = MatmulPipes.open(g, s)?
+    let mm_pre = MatmulPrePipes.open(g, s)?
+
+    let inv_freq_global = make_inv_freq(g, c.head_dim, c.rope_base)?
+    let inv_freq_swa = make_inv_freq(g, c.head_dim, c.rope_base_swa)?
+
+    let n_swa = c.n_swa_layers.to_u64()
+    let n_glob = c.n_global_layers.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let e = c.n_embd.to_u64()
+    let f = c.n_ff.to_u64()
+    let r = rows.to_u64()
+    let nb: u64 = if r > PREFILL_CHUNK.to_u64() { r } else { PREFILL_CHUNK.to_u64() }
+    let tok_bytes = kv_q4_tok_bytes(c.head_dim).to_u64()
+
+    let shared_swa_bytes = min_buf_bytes(2 * n_swa * gd * cap_p_swa.to_u64())
+    let tail_swa_bytes = min_buf_bytes(2 * r * n_swa * gd * cap_t_swa.to_u64())
+    // Lazily page Global INT4 KV in KV_PAGE_TOKENS (4K) increments so 64K-256K servers boot with ~17 MB instead of >1 GB.
+    let alloc_p_q4 = if cap_p > KV_PAGE_TOKENS { KV_PAGE_TOKENS } else { cap_p }
+    let shared_q4_bytes = min_buf_bytes(n_glob * c.kv_heads.to_u64() * alloc_p_q4.to_u64() * tok_bytes)
+    let tail_q4_bytes = min_buf_bytes(r * n_glob * c.kv_heads.to_u64() * cap_t.to_u64() * tok_bytes)
+    let part_cap = if alloc_p_q4 > cap_p_swa { alloc_p_q4 } else { cap_p_swa }
+    let max_parts = (part_cap.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
+
+    let shared_k_swa = g.buffer(shared_swa_bytes)?
+    let shared_v_swa = g.buffer(shared_swa_bytes)?
+    let tail_k_swa = g.buffer(tail_swa_bytes)?
+    let tail_v_swa = g.buffer(tail_swa_bytes)?
+    let shared_k_q4 = g.buffer(shared_q4_bytes)?
+    let shared_v_q4 = g.buffer(shared_q4_bytes)?
+    let tail_k_q4 = g.buffer(tail_q4_bytes)?
+    let tail_v_q4 = g.buffer(tail_q4_bytes)?
+    let x = g.buffer(nb * e * 4)?
+    let xn = g.buffer(nb * e * 4)?
+    let q = g.buffer(nb * hd * 4)?
+    let qr = g.buffer(nb * hd * 4)?
+    let k = g.buffer(nb * gd * 4)?
+    let v = g.buffer(nb * gd * 4)?
+    let att = g.buffer(nb * hd * 4)?
+    let att_gate = g.buffer(nb * hd * 4)?
+    let o = g.buffer(nb * e * 4)?
+    let gate = g.buffer(nb * f * 4)?
+    let up = g.buffer(nb * f * 4)?
+    let act = g.buffer(nb * f * 4)?
+    let logits = g.buffer(r * c.n_vocab.to_u64() * 4)?
+    let part_o = g.buffer(max_parts * r * hd * 4)?
+    let part_ms = g.buffer(max_parts * r * c.heads.to_u64() * 8)?
+    let tokens = g.buffer(nb * 4)?
+    let pos = g.buffer(nb * 4)?
+    let row_base_swa = g.buffer(nb * 4)?
+    let row_base_q4 = g.buffer(nb * 4)?
+    let tail_len = g.buffer(r * 4)?
+    let argmax = g.buffer(r * 4)?
+
+    let res = g.resident([
+        m.buf, inv_freq_global, inv_freq_swa,
+        shared_k_swa, shared_v_swa, tail_k_swa, tail_v_swa,
+        tail_k_q4, tail_v_q4,
+        x, xn, q, qr, k, v, att, att_gate, o, gate, up, act,
+        logits, tokens, pos, row_base_swa, row_base_q4, tail_len, argmax,
+    ])?
+    let q4_res = g.resident([shared_k_q4, shared_v_q4, part_o, part_ms])?
+
+    Graph {
+        config: c,
+        max_prefix: max_prefix,
+        max_tail: max_tail,
+        max_agents: max_agents,
+        prefix_len: 0,
+        last_gpu_ns: 0,
+        cap_p: cap_p,
+        alloc_p_q4: alloc_p_q4,
+        cap_p_swa: cap_p_swa,
+        cap_t: cap_t,
+        cap_t_swa: cap_t_swa,
+        g: g,
+        w: m.buf,
+        residency: res,
+        q4_residency: q4_res,
+        layers: m.weights.layers.clone(),
+        token_embd: m.weights.token_embd,
+        output_norm: m.weights.output_norm,
+        output: m.weights.output,
+        rows: rows,
+        shape: s,
+        ops: ops,
+        attn: attn,
+        tail: tail,
+        mm: mm,
+        mm_pre: mm_pre,
+        inv_freq_global: inv_freq_global,
+        inv_freq_swa: inv_freq_swa,
+        shared_k_swa: shared_k_swa,
+        shared_v_swa: shared_v_swa,
+        tail_k_swa: tail_k_swa,
+        tail_v_swa: tail_v_swa,
+        shared_k_q4: shared_k_q4,
+        shared_v_q4: shared_v_q4,
+        tail_k_q4: tail_k_q4,
+        tail_v_q4: tail_v_q4,
+        x: x,
+        xn: xn,
+        q: q,
+        qr: qr,
+        k: k,
+        v: v,
+        att: att,
+        att_gate: att_gate,
+        o: o,
+        gate: gate,
+        up: up,
+        act: act,
+        logits: logits,
+        part_o: part_o,
+        part_ms: part_ms,
+        tokens: tokens,
+        pos: pos,
+        row_base_swa: row_base_swa,
+        row_base_q4: row_base_q4,
+        tail_len: tail_len,
+        argmax: argmax,
+        io: [],
+    }
+}
+
+/// Releases all Metal buffers owned by this Graph (does not release the shared Model weight buffer).
+pub fn Graph.release(gr: Graph) needs { GpuSys } {
+    gr.g.unresident(gr.residency)
+    gr.g.unresident(gr.q4_residency)
+    for b in [
+        gr.inv_freq_global, gr.inv_freq_swa,
+        gr.shared_k_swa, gr.shared_v_swa, gr.tail_k_swa, gr.tail_v_swa,
+        gr.shared_k_q4, gr.shared_v_q4, gr.tail_k_q4, gr.tail_v_q4,
+        gr.x, gr.xn, gr.q, gr.qr, gr.k, gr.v, gr.att, gr.att_gate, gr.o,
+        gr.gate, gr.up, gr.act, gr.logits, gr.part_o, gr.part_ms,
+        gr.tokens, gr.pos, gr.row_base_swa, gr.row_base_q4, gr.tail_len, gr.argmax,
+    ] { b.release() }
+}
+
+/// Lazily grows the paged Global INT4 KV slab (and split-KV reduction scratch) in KV_PAGE_TOKENS
+/// increments when a long prompt or decode sequence exceeds `gr.alloc_p_q4`. Preserves all live KV rows.
+pub fn Graph.ensure_q4_capacity(mut gr: Graph, needed: u32) needs { GpuSys } fails { GpuError } {
+    if needed <= gr.alloc_p_q4 { return }
+    if needed > gr.cap_p {
+        fail GpuError { message: "sequence length $needed overflows max_prefix (${gr.cap_p})" }
+    }
+    let next_cap = gr.alloc_p_q4
+    if next_cap == 0 { next_cap = KV_PAGE_TOKENS }
+    while next_cap < needed {
+        let doubled = next_cap.to_u64() * 2
+        next_cap = if doubled > gr.cap_p.to_u64() { gr.cap_p } else { doubled.to_u32() }
+    }
+    // Round up to page boundary (clamped at cap_p).
+    let rem = next_cap % KV_PAGE_TOKENS
+    if rem != 0 && next_cap < gr.cap_p {
+        let rounded = next_cap.to_u64() + (KV_PAGE_TOKENS - rem).to_u64()
+        next_cap = if rounded > gr.cap_p.to_u64() { gr.cap_p } else { rounded.to_u32() }
+    }
+    let c = gr.config
+    let n_glob = c.n_global_layers.to_u64()
+    let kv_h = c.kv_heads.to_u64()
+    let tok_bytes = kv_q4_tok_bytes(c.head_dim).to_u64()
+    let new_q4_bytes = min_buf_bytes(n_glob * kv_h * next_cap.to_u64() * tok_bytes)
+    let r = gr.rows.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let part_cap = if next_cap > gr.cap_p_swa { next_cap } else { gr.cap_p_swa }
+    let max_parts = (part_cap.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
+
+    let new_k = gr.g.buffer(new_q4_bytes)?
+    let new_v = gr.g.buffer(new_q4_bytes)?
+    let new_po = gr.g.buffer(max_parts * r * hd * 4)?
+    let new_pms = gr.g.buffer(max_parts * r * c.heads.to_u64() * 8)?
+
+    if gr.prefix_len > 0 && n_glob > 0 {
+        let live_bytes = gr.prefix_len.to_u64() * tok_bytes
+        let old_stride = gr.alloc_p_q4.to_u64() * tok_bytes
+        let new_stride = next_cap.to_u64() * tok_bytes
+        let tmp: Vec<u8> = Vec.filled(live_bytes, 0u8)
+        for li in 0u64..n_glob {
+            for g in 0u64..kv_h {
+                let idx = li * kv_h + g
+                gr.shared_k_q4.read(idx * old_stride, mut tmp)?
+                new_k.write(idx * new_stride, tmp)?
+                gr.shared_v_q4.read(idx * old_stride, mut tmp)?
+                new_v.write(idx * new_stride, tmp)?
+            }
+        }
+    }
+
+    let new_res = gr.g.resident([new_k, new_v, new_po, new_pms])?
+    gr.g.unresident(gr.q4_residency)
+    gr.shared_k_q4.release()
+    gr.shared_v_q4.release()
+    gr.part_o.release()
+    gr.part_ms.release()
+    gr.shared_k_q4 = new_k
+    gr.shared_v_q4 = new_v
+    gr.part_o = new_po
+    gr.part_ms = new_pms
+    gr.q4_residency = new_res
+    gr.alloc_p_q4 = next_cap
+}
+
+/// Shared target weight handles borrowed by `DFlash.propose`.
+pub fn Graph.target_weights(gr: Graph) -> (Buf, TensorRef, TensorRef) {
+    (gr.w, gr.token_embd, gr.output)
+}
+
+/// Resets the shared prefix length to 0 so the same Graph can prefill a fresh conversation.
+pub fn Graph.reset_prefix(mut gr: Graph) { gr.prefix_len = 0 }
+
+/// Total GPU KV cache bytes allocated by this Graph (SWA FP16 ring + Global INT4, shared + tail).
+pub fn Graph.kv_bytes(gr: Graph) -> u64 {
+    let c = gr.config
+    let n_swa = c.n_swa_layers.to_u64()
+    let n_glob = c.n_global_layers.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let r = gr.rows.to_u64()
+    let tok_b = kv_q4_tok_bytes(c.head_dim).to_u64()
+    let sh_swa = 2 * (2 * n_swa * gd * gr.cap_p_swa.to_u64())
+    let tl_swa = 2 * (2 * r * n_swa * gd * gr.cap_t_swa.to_u64())
+    let sh_q4 = 2 * (n_glob * c.kv_heads.to_u64() * gr.alloc_p_q4.to_u64() * tok_b)
+    let tl_q4 = 2 * (r * n_glob * c.kv_heads.to_u64() * gr.cap_t.to_u64() * tok_b)
+    sh_swa + tl_swa + sh_q4 + tl_q4
+}
+
+priv fn Graph.put_u32s(mut gr: Graph, b: Buf, vals: [u32]) needs { GpuSys } fails { GpuError } {
+    gr.io.clear()
+    for v in vals { gr.io.push_u32_le(v) }
+    b.write(0, gr.io)?
+}
+
+priv fn Graph.finish(mut gr: Graph, e: Enc) needs { GpuSys } fails { GpuError } {
+    e.submit()?
+    let span = e.wait()?
+    gr.last_gpu_ns = span.end_ns - span.start_ns
+}
+
+priv fn read_f32(b: Buf, off: u64, count: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let bytes: Vec<u8> = Vec.filled(count * 4, 0u8)
+    b.read(off, mut bytes)?
+    bytes_f32(bytes)
+}
+
+priv fn Graph.mat(gr: Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+    if pre { gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? } else { gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? }
+}
+
+/// Muse Glimmer 1.5 FFN half of layer `li` for `n` rows:
+/// pre-FFN RMSNorm -> gate/up -> SwiGLU -> down -> post_ffw_norm (1e-8) + residual add.
+priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let ly = gr.layers[li]
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    gr.mat(e, ly.ffn_gate, gr.xn, gr.gate, n, pre)?
+    gr.mat(e, ly.ffn_up, gr.xn, gr.up, n, pre)?
+    e.barrier()?
+    gr.ops.enc_swiglu(e, at(gr.gate, 0), at(gr.up, 0), at(gr.act, 0), n * c.n_ff)?
+    e.barrier()?
+    gr.mat(e, ly.ffn_down, gr.act, gr.o, n, pre)?
+    e.barrier()?
+    gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_ffw_norm.off), n, c.n_embd, c.post_norm_eps)?
+    e.barrier()?
+}
+
+@derive(Copy)
+priv struct TapBuf {
+    buf: Buf
+    pipe: Pipe
+}
+
+/// Layers `from..to` of one prefill chunk of `n` tokens starting at shared position `pos0`.
+/// If `use_embd_input` is false, looks up `gr.tokens` into `gr.x`; otherwise expects raw f32
+/// embeddings already written into `gr.x`. In both cases applies Glimmer's weightless embd RMSNorm.
+/// When `tap` is `.Some(...)`, copies `gr.x` BEFORE each layer listed in `tap_layers` into `tap.buf`.
+priv fn Graph.enc_prefill_ex(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64, use_embd_input: bool, tap: Option<TapBuf>, tap_layers: [u32]) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let s = gr.shape
+    let hd = c.heads * c.head_dim
+    let tok_bytes = kv_q4_tok_bytes(c.head_dim)
+    let swa_layer_bytes = 2 * c.kv_heads.to_u64() * gr.cap_p_swa.to_u64() * c.head_dim.to_u64()
+    let q4_layer_bytes = c.kv_heads.to_u64() * gr.alloc_p_q4.to_u64() * tok_bytes.to_u64()
+    let scale = 1.0f32 / std.f32.sqrt(c.head_dim.to_f32())
+    let a_swa = AttnParams {
+        prefix_len: pos0 + n, prefix_cap: gr.cap_p_swa, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0, scale: scale, pos0: pos0, swa_win: c.swa_window,
+    }
+    let a_q4 = AttnParams {
+        prefix_len: pos0 + n, prefix_cap: gr.alloc_p_q4, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0, scale: scale, pos0: pos0, swa_win: 0,
+    }
+    if from == 0 {
+        if !use_embd_input {
+            gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
+            e.barrier()?
+        }
+        gr.ops.enc_rms_norm_noweight(e, at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
+    for li in from..to {
+        if tap is .Some(tb) {
+            let lu = li.to_u32()
+            for slot in 0u64..tap_layers.len() {
+                if tap_layers[slot] == lu {
+                    let total = n * c.n_embd
+                    e.pipe(tb.pipe)?
+                    e.buf(0, gr.x, 0)?
+                    e.buf(1, tb.buf, 0)?
+                    e.params(2, [n, c.n_embd, tap_layers.len().to_u32(), slot.to_u32()])?
+                    e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+                    e.barrier()?
+                }
+            }
+        }
+        let ly = gr.layers[li]
+        let inv_f = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq_global }
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
+        gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
+        gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
+        gr.mat(e, ly.attn_gate, gr.xn, gr.att_gate, n, true)?
+        e.barrier()?
+        gr.ops.enc_qk_rms_norm(e, at(gr.q, 0), at(gr.w, ly.attn_q_norm.off), n, c.heads, c.head_dim, c.norm_eps)?
+        gr.ops.enc_qk_rms_norm(e, at(gr.k, 0), at(gr.w, ly.attn_k_norm.off), n, c.kv_heads, c.head_dim, c.norm_eps)?
+        e.barrier()?
+        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(inv_f, 0), at(gr.pos, 0), n)?
+        if ly.is_swa {
+            let kv_off = ly.kv_slot.to_u64() * swa_layer_bytes
+            gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k_swa, kv_off), at(gr.shared_v_swa, kv_off),
+                at(inv_f, 0), at(gr.pos, 0), at(gr.row_base_swa, 0), n, gr.cap_p_swa * c.head_dim)?
+            e.barrier()?
+            gr.tail.enc_prefill_swa(e, s, a_swa, at(gr.qr, 0), at(gr.shared_k_swa, kv_off), at(gr.shared_v_swa, kv_off), at(gr.att, 0), n)?
+        } else {
+            let kv_off = ly.kv_slot.to_u64() * q4_layer_bytes
+            gr.ops.enc_kv_store_q4(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k_q4, kv_off), at(gr.shared_v_q4, kv_off),
+                at(inv_f, 0), at(gr.pos, 0), at(gr.row_base_q4, 0), n, gr.alloc_p_q4 * tok_bytes)?
+            e.barrier()?
+            gr.tail.enc_prefill_q4(e, s, a_q4, at(gr.qr, 0), at(gr.shared_k_q4, kv_off), at(gr.shared_v_q4, kv_off), at(gr.att, 0), n)?
+        }
+        e.barrier()?
+        gr.ops.enc_mul_sigmoid(e, at(gr.att, 0), at(gr.att_gate, 0), n * hd)?
+        e.barrier()?
+        gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
+        e.barrier()?
+        gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), n, c.n_embd, c.post_norm_eps)?
+        e.barrier()?
+        gr.enc_ffn(e, li, n, true)?
+    }
+}
+
+priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64, use_embd_input: bool) needs { GpuSys } fails { GpuError } {
+    gr.enc_prefill_ex(e, n, pos0, from, to, use_embd_input, .None, [])?
+}
+
+priv fn Graph.put_prefill_pos(mut gr: Graph, n: u32, pos0: u32) needs { GpuSys } fails { GpuError } {
+    let d = gr.config.head_dim
+    let tok_bytes = kv_q4_tok_bytes(d)
+    let ps: Vec<u32> = [pos0 + i for i in 0u32..n]
+    gr.put_u32s(gr.pos, ps)?
+    let rb_swa: Vec<u32> = [((pos0 + i) % gr.cap_p_swa) * d for i in 0u32..n]
+    gr.put_u32s(gr.row_base_swa, rb_swa)?
+    let rb_q4: Vec<u32> = [(pos0 + i) * tok_bytes for i in 0u32..n]
+    gr.put_u32s(gr.row_base_q4, rb_q4)?
+}
+
+priv fn Graph.put_prefill(mut gr: Graph, chunk: [u32], pos0: u32) needs { GpuSys } fails { GpuError } {
+    let n = chunk.len().to_u32()
+    gr.put_u32s(gr.tokens, chunk)?
+    gr.put_prefill_pos(n, pos0)?
+}
+
+/// Prefills text `tokens` at positions `prefix_len..` into the shared hybrid KV cache.
+pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuError } {
+    let total = tokens.len()
+    if gr.prefix_len.to_u64() + total > gr.cap_p.to_u64() {
+        fail GpuError { message: "prefill of $total tokens overflows the shared cache (${gr.prefix_len} of ${gr.cap_p} used)" }
+    }
+    gr.ensure_q4_capacity(gr.prefix_len + total.to_u32())?
+    let i: u64 = 0
+    while i < total {
+        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let n = (end - i).to_u32()
+        let pos0 = gr.prefix_len
+        gr.put_prefill(tokens[i..end], pos0)?
+        let e = gr.g.begin()?
+        gr.enc_prefill(e, n, pos0, 0, gr.layers.len(), false)?
+        gr.finish(e)?
+        gr.prefix_len += n
+        i = end
+    }
+}
+
+/// Prefills pre-computed float32 embeddings `[n_toks, n_embd]` (e.g., from ViT-G/14 vision projector)
+/// at positions `prefix_len..` into the shared hybrid KV cache.
+pub fn Graph.prefill_embds(mut gr: Graph, embds: [f32]) needs { GpuSys } fails { GpuError } {
+    let ne = gr.config.n_embd.to_u64()
+    if embds.len() % ne != 0 {
+        fail GpuError { message: "prefill_embds length ${embds.len()} is not a multiple of n_embd ($ne)" }
+    }
+    let total = embds.len() / ne
+    if gr.prefix_len.to_u64() + total > gr.cap_p.to_u64() {
+        fail GpuError { message: "prefill_embds of $total tokens overflows the shared cache (${gr.prefix_len} of ${gr.cap_p} used)" }
+    }
+    gr.ensure_q4_capacity(gr.prefix_len + total.to_u32())?
+    let i: u64 = 0
+    while i < total {
+        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let n = (end - i).to_u32()
+        let pos0 = gr.prefix_len
+        gr.io.clear()
+        for k in (i * ne)..(end * ne) { gr.io.push_u32_le(embds[k].to_bits()) }
+        gr.x.write(0, gr.io)?
+        gr.put_prefill_pos(n, pos0)?
+        let e = gr.g.begin()?
+        gr.enc_prefill(e, n, pos0, 0, gr.layers.len(), true)?
+        gr.finish(e)?
+        gr.prefix_len += n
+        i = end
+    }
+}
+
+/// Prefills text `tokens` at positions `prefix_len..` into the shared hybrid KV cache,
+/// tapping hidden states into `df` and ingesting them into DFlash's SWA context ring.
+pub fn Graph.prefill_tap(mut gr: Graph, tokens: [u32], mut df: DFlash) needs { GpuSys } fails { GpuError } {
+    let total = tokens.len()
+    if gr.prefix_len.to_u64() + total > gr.cap_p.to_u64() {
+        fail GpuError { message: "prefill_tap of $total tokens overflows the shared cache (${gr.prefix_len} of ${gr.cap_p} used)" }
+    }
+    gr.ensure_q4_capacity(gr.prefix_len + total.to_u32())?
+    let tb = TapBuf { buf: df.tap_buf, pipe: df.pipes.tap_copy }
+    let i: u64 = 0
+    while i < total {
+        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let n = (end - i).to_u32()
+        let pos0 = gr.prefix_len
+        gr.put_prefill(tokens[i..end], pos0)?
+        let e = gr.g.begin()?
+        gr.enc_prefill_ex(e, n, pos0, 0, gr.layers.len(), false, .Some(tb), df.target_layers)?
+        gr.finish(e)?
+        gr.prefix_len += n
+        df.ingest_ctx(n, pos0)?
+        i = end
+    }
+}
+
+/// Prefills pre-computed float32 embeddings `[n_toks, n_embd]` while tapping hidden states into `df`.
+pub fn Graph.prefill_embds_tap(mut gr: Graph, embds: [f32], mut df: DFlash) needs { GpuSys } fails { GpuError } {
+    let ne = gr.config.n_embd.to_u64()
+    if embds.len() % ne != 0 {
+        fail GpuError { message: "prefill_embds_tap length ${embds.len()} is not a multiple of n_embd ($ne)" }
+    }
+    let total = embds.len() / ne
+    if gr.prefix_len.to_u64() + total > gr.cap_p.to_u64() {
+        fail GpuError { message: "prefill_embds_tap of $total tokens overflows the shared cache (${gr.prefix_len} of ${gr.cap_p} used)" }
+    }
+    gr.ensure_q4_capacity(gr.prefix_len + total.to_u32())?
+    let tb = TapBuf { buf: df.tap_buf, pipe: df.pipes.tap_copy }
+    let i: u64 = 0
+    while i < total {
+        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let n = (end - i).to_u32()
+        let pos0 = gr.prefix_len
+        gr.io.clear()
+        for k in (i * ne)..(end * ne) { gr.io.push_u32_le(embds[k].to_bits()) }
+        gr.x.write(0, gr.io)?
+        gr.put_prefill_pos(n, pos0)?
+        let e = gr.g.begin()?
+        gr.enc_prefill_ex(e, n, pos0, 0, gr.layers.len(), true, .Some(tb), df.target_layers)?
+        gr.finish(e)?
+        gr.prefix_len += n
+        df.ingest_ctx(n, pos0)?
+        i = end
+    }
+}
+
+/// Muse Glimmer 1.5 FFN half of layer `li` for `n` rows using fast small-batch `df.mat` (r1/r8/r16).
+priv fn Graph.enc_ffn_fast(gr: Graph, e: Enc, df: DFlash, li: u64, n: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let ly = gr.layers[li]
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    df.mat(e, gr.w, ly.ffn_gate, at(gr.xn, 0), at(gr.gate, 0), n)?
+    df.mat(e, gr.w, ly.ffn_up, at(gr.xn, 0), at(gr.up, 0), n)?
+    e.barrier()?
+    gr.ops.enc_swiglu(e, at(gr.gate, 0), at(gr.up, 0), at(gr.act, 0), n * c.n_ff)?
+    e.barrier()?
+    df.mat(e, gr.w, ly.ffn_down, at(gr.act, 0), at(gr.o, 0), n)?
+    e.barrier()?
+    gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_ffw_norm.off), n, c.n_embd, c.post_norm_eps)?
+    e.barrier()?
+}
+
+/// Fast causal verification forward pass for `n` (`1..=16`) tokens using `df.mat` (r1/r8/r16 decode GEMMs)
+/// instead of the 64x64 prefill GEMM, tapping hidden states BEFORE each layer in `df.target_layers`.
+priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let s = gr.shape
+    let hd = c.heads * c.head_dim
+    let tok_bytes = kv_q4_tok_bytes(c.head_dim)
+    let swa_layer_bytes = 2 * c.kv_heads.to_u64() * gr.cap_p_swa.to_u64() * c.head_dim.to_u64()
+    let q4_layer_bytes = c.kv_heads.to_u64() * gr.alloc_p_q4.to_u64() * tok_bytes.to_u64()
+    let scale = 1.0f32 / std.f32.sqrt(c.head_dim.to_f32())
+    let a_swa = AttnParams {
+        prefix_len: pos0 + n, prefix_cap: gr.cap_p_swa, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0, scale: scale, pos0: pos0, swa_win: c.swa_window,
+    }
+    let a_q4 = AttnParams {
+        prefix_len: pos0 + n, prefix_cap: gr.alloc_p_q4, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0, scale: scale, pos0: pos0, swa_win: 0,
+    }
+    gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
+    e.barrier()?
+    gr.ops.enc_rms_norm_noweight(e, at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    for li in 0u64..gr.layers.len() {
+        let lu = li.to_u32()
+        for slot in 0u64..df.target_layers.len() {
+            if df.target_layers[slot] == lu {
+                let total = n * c.n_embd
+                e.pipe(df.pipes.tap_copy)?
+                e.buf(0, gr.x, 0)?
+                e.buf(1, df.tap_buf, 0)?
+                e.params(2, [n, c.n_embd, df.target_layers.len().to_u32(), slot.to_u32()])?
+                e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+                e.barrier()?
+            }
+        }
+        let ly = gr.layers[li]
+        let inv_f = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq_global }
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        df.mat(e, gr.w, ly.attn_q, at(gr.xn, 0), at(gr.q, 0), n)?
+        df.mat(e, gr.w, ly.attn_k, at(gr.xn, 0), at(gr.k, 0), n)?
+        df.mat(e, gr.w, ly.attn_v, at(gr.xn, 0), at(gr.v, 0), n)?
+        df.mat(e, gr.w, ly.attn_gate, at(gr.xn, 0), at(gr.att_gate, 0), n)?
+        e.barrier()?
+        gr.ops.enc_qk_rms_norm(e, at(gr.q, 0), at(gr.w, ly.attn_q_norm.off), n, c.heads, c.head_dim, c.norm_eps)?
+        gr.ops.enc_qk_rms_norm(e, at(gr.k, 0), at(gr.w, ly.attn_k_norm.off), n, c.kv_heads, c.head_dim, c.norm_eps)?
+        e.barrier()?
+        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(inv_f, 0), at(gr.pos, 0), n)?
+        if ly.is_swa {
+            let kv_off = ly.kv_slot.to_u64() * swa_layer_bytes
+            gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k_swa, kv_off), at(gr.shared_v_swa, kv_off),
+                at(inv_f, 0), at(gr.pos, 0), at(gr.row_base_swa, 0), n, gr.cap_p_swa * c.head_dim)?
+            e.barrier()?
+            gr.tail.enc_prefill_swa(e, s, a_swa, at(gr.qr, 0), at(gr.shared_k_swa, kv_off), at(gr.shared_v_swa, kv_off), at(gr.att, 0), n)?
+        } else {
+            let kv_off = ly.kv_slot.to_u64() * q4_layer_bytes
+            gr.ops.enc_kv_store_q4(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k_q4, kv_off), at(gr.shared_v_q4, kv_off),
+                at(inv_f, 0), at(gr.pos, 0), at(gr.row_base_q4, 0), n, gr.alloc_p_q4 * tok_bytes)?
+            e.barrier()?
+            gr.tail.enc_prefill_q4(e, s, a_q4, at(gr.qr, 0), at(gr.shared_k_q4, kv_off), at(gr.shared_v_q4, kv_off), at(gr.att, 0), n)?
+        }
+        e.barrier()?
+        gr.ops.enc_mul_sigmoid(e, at(gr.att, 0), at(gr.att_gate, 0), n * hd)?
+        e.barrier()?
+        df.mat(e, gr.w, ly.attn_output, at(gr.att, 0), at(gr.o, 0), n)?
+        e.barrier()?
+        gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), n, c.n_embd, c.post_norm_eps)?
+        e.barrier()?
+        gr.enc_ffn_fast(e, df, li, n)?
+    }
+}
+
+/// Runs a causal verification block of `n` (`1..=16`) tokens at `pos0 = gr.prefix_len` through the
+/// 30B target model, tapping hidden states into `df.tap_buf` and returning `(argmax_ids, all_logits)`.
+/// Does NOT advance `gr.prefix_len` or `df.ctx_len` so the caller commits only the accepted prefix.
+pub fn Graph.verify_block(mut gr: Graph, tokens: [u32], df: DFlash, need_logits: bool, ignore_eos: bool) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
+    let n = tokens.len().to_u32()
+    if n == 0 || n > df.config.block_size {
+        fail GpuError { message: "verify_block takes 1 to ${df.config.block_size} tokens, got $n" }
+    }
+    let pos0 = gr.prefix_len
+    if pos0 + n > gr.cap_p {
+        fail GpuError { message: "verify_block overflows shared cache ($pos0 + $n > ${gr.cap_p})" }
+    }
+    gr.ensure_q4_capacity(pos0 + n)?
+    let c = gr.config
+    gr.put_prefill(tokens, pos0)?
+    let e = gr.g.begin()?
+    gr.enc_verify_fast(e, df, n, pos0)?
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    df.mat(e, gr.w, gr.output, at(gr.xn, 0), at(df.verify_logits, 0), n)?
+    e.barrier()?
+    gr.ops.enc_scale_softcap(e, at(df.verify_logits, 0), n * c.n_vocab, c.logit_scale, c.logit_softcap)?
+    e.barrier()?
+    gr.ops.enc_argmax(e, at(df.verify_logits, 0), at(df.verify_argmax, 0), n, c.n_vocab)?
+    gr.finish(e)?
+
+    gr.io.clear()
+    for _i in 0u32..n { gr.io.push_u32_le(0) }
+    df.verify_argmax.read(0, mut gr.io)?
+    let argmax_ids: Vec<u32> = [std.bytes.load_u32_le(gr.io, i.to_u64() * 4) for i in 0u32..n]
+
+    let nv = c.n_vocab.to_u64()
+    if ignore_eos && !need_logits {
+        for r in 0u64..argmax_ids.len() {
+            if is_eog(c, argmax_ids[r]) {
+                let row = read_f32(df.verify_logits, r * nv * 4, nv)?
+                let best: u32 = 0
+                let best_v = std.f32.from_bits(0xFF800000u32)
+                for t in 0u64..nv {
+                    let id = t.to_u32()
+                    if !is_eog(c, id) && row[t] > best_v {
+                        best = id
+                        best_v = row[t]
+                    }
+                }
+                argmax_ids[r] = best
+            }
+        }
+    }
+
+    let logits: Vec<f32> = if need_logits {
+        read_f32(df.verify_logits, 0, n.to_u64() * nv)?
+    } else {
+        []
+    }
+    (argmax_ids, logits)
+}
+
+/// Writes decode inputs for `gr.rows` rows. Idle rows copy row 0.
+priv fn Graph.put_decode(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let nr = n_rows.to_u64()
+    if n_rows == 0 || n_rows > gr.rows { fail GpuError { message: "decode_step takes 1 to ${gr.rows} rows, got $n_rows" } }
+    if tokens.len() < nr || positions.len() < nr || tail_lens.len() < nr {
+        fail GpuError { message: "decode_step needs $n_rows tokens, positions, and tail lengths" }
+    }
+    for a in 0u64..nr {
+        if tail_lens[a] == 0 || tail_lens[a] > gr.cap_t {
+            fail GpuError { message: "tail length ${tail_lens[a]} of row $a is outside 1 to ${gr.cap_t}" }
+        }
+    }
+    let tok_bytes = kv_q4_tok_bytes(c.head_dim)
+    let agent_stride_swa = c.n_swa_layers * c.kv_heads * gr.cap_t_swa * c.head_dim
+    let agent_stride_q4 = c.n_global_layers * c.kv_heads * gr.cap_t * tok_bytes
+    let r = gr.rows
+    gr.io.clear()
+    for a in 0u32..r {
+        let src = if a < n_rows { a.to_u64() } else { 0u64 }
+        gr.io.push_u32_le(tokens[src])
+    }
+    gr.tokens.write(0, gr.io)?
+    gr.io.clear()
+    for a in 0u32..r {
+        let src = if a < n_rows { a.to_u64() } else { 0u64 }
+        gr.io.push_u32_le(positions[src])
+    }
+    gr.pos.write(0, gr.io)?
+    gr.io.clear()
+    for a in 0u32..r {
+        let src = if a < n_rows { a.to_u64() } else { 0u64 }
+        gr.io.push_u32_le(tail_lens[src])
+    }
+    gr.tail_len.write(0, gr.io)?
+    gr.io.clear()
+    for a in 0u32..r {
+        let src = if a < n_rows { a.to_u64() } else { 0u64 }
+        gr.io.push_u32_le(a * agent_stride_swa + ((tail_lens[src] - 1) % gr.cap_t_swa) * c.head_dim)
+    }
+    gr.row_base_swa.write(0, gr.io)?
+    gr.io.clear()
+    for a in 0u32..r {
+        let src = if a < n_rows { a.to_u64() } else { 0u64 }
+        gr.io.push_u32_le(a * agent_stride_q4 + (tail_lens[src] - 1) * tok_bytes)
+    }
+    gr.row_base_q4.write(0, gr.io)?
+}
+
+/// Decode layers `from..to` for `gr.rows` rows.
+priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let s = gr.shape
+    let n = gr.rows
+    let hd = c.heads * c.head_dim
+    let tok_bytes = kv_q4_tok_bytes(c.head_dim)
+    let sh_swa_layer = 2 * c.kv_heads.to_u64() * gr.cap_p_swa.to_u64() * c.head_dim.to_u64()
+    let tl_swa_layer = 2 * c.kv_heads.to_u64() * gr.cap_t_swa.to_u64() * c.head_dim.to_u64()
+    let sh_q4_layer = c.kv_heads.to_u64() * gr.alloc_p_q4.to_u64() * tok_bytes.to_u64()
+    let tl_q4_layer = c.kv_heads.to_u64() * gr.cap_t.to_u64() * tok_bytes.to_u64()
+    let scale = 1.0f32 / std.f32.sqrt(c.head_dim.to_f32())
+
+    let swa_pos0 = if c.swa_window > 0 && gr.prefix_len > c.swa_window { gr.prefix_len - c.swa_window } else { 0u32 }
+    let swa_active = gr.prefix_len - swa_pos0
+    let swa_parts = (swa_active + PREFIX_CHUNK - 1) / PREFIX_CHUNK
+    let a_swa = AttnParams {
+        prefix_len: gr.prefix_len, prefix_cap: gr.cap_p_swa, tail_cap: gr.cap_t_swa,
+        agent_stride: c.n_swa_layers * c.kv_heads * gr.cap_t_swa * c.head_dim,
+        n_prefix_parts: swa_parts, n_parts: swa_parts + 1,
+        scale: scale, pos0: swa_pos0, swa_win: c.swa_window,
+    }
+    let q4_parts = (gr.prefix_len + PREFIX_CHUNK - 1) / PREFIX_CHUNK
+    let a_q4 = AttnParams {
+        prefix_len: gr.prefix_len, prefix_cap: gr.alloc_p_q4, tail_cap: gr.cap_t,
+        agent_stride: c.n_global_layers * c.kv_heads * gr.cap_t * tok_bytes,
+        n_prefix_parts: q4_parts, n_parts: q4_parts + 1,
+        scale: scale, pos0: 0, swa_win: 0,
+    }
+
+    if from == 0 {
+        gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
+        e.barrier()?
+        gr.ops.enc_rms_norm_noweight(e, at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
+    for li in from..to {
+        let ly = gr.layers[li]
+        let inv_f = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq_global }
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        gr.mat(e, ly.attn_q, gr.xn, gr.q, n, false)?
+        gr.mat(e, ly.attn_k, gr.xn, gr.k, n, false)?
+        gr.mat(e, ly.attn_v, gr.xn, gr.v, n, false)?
+        gr.mat(e, ly.attn_gate, gr.xn, gr.att_gate, n, false)?
+        e.barrier()?
+        gr.ops.enc_qk_rms_norm(e, at(gr.q, 0), at(gr.w, ly.attn_q_norm.off), n, c.heads, c.head_dim, c.norm_eps)?
+        gr.ops.enc_qk_rms_norm(e, at(gr.k, 0), at(gr.w, ly.attn_k_norm.off), n, c.kv_heads, c.head_dim, c.norm_eps)?
+        e.barrier()?
+        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(inv_f, 0), at(gr.pos, 0), n)?
+        if ly.is_swa {
+            let sh = ly.kv_slot.to_u64() * sh_swa_layer
+            let tl = ly.kv_slot.to_u64() * tl_swa_layer
+            gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k_swa, tl), at(gr.tail_v_swa, tl),
+                at(inv_f, 0), at(gr.pos, 0), at(gr.row_base_swa, 0), n, gr.cap_t_swa * c.head_dim)?
+            e.barrier()?
+            gr.attn.enc_prefix_swa(e, s, a_swa, at(gr.qr, 0), at(gr.shared_k_swa, sh), at(gr.shared_v_swa, sh),
+                at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.pos, 0))?
+            gr.tail.enc_tail_swa(e, s, a_swa, at(gr.qr, 0), at(gr.tail_k_swa, tl), at(gr.tail_v_swa, tl),
+                at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
+            e.barrier()?
+            gr.attn.enc_merge(e, s, a_swa, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
+        } else {
+            let sh = ly.kv_slot.to_u64() * sh_q4_layer
+            let tl = ly.kv_slot.to_u64() * tl_q4_layer
+            gr.ops.enc_kv_store_q4(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k_q4, tl), at(gr.tail_v_q4, tl),
+                at(inv_f, 0), at(gr.pos, 0), at(gr.row_base_q4, 0), n, gr.cap_t * tok_bytes)?
+            e.barrier()?
+            gr.attn.enc_prefix_q4(e, s, a_q4, at(gr.qr, 0), at(gr.shared_k_q4, sh), at(gr.shared_v_q4, sh),
+                at(gr.part_o, 0), at(gr.part_ms, 0))?
+            gr.tail.enc_tail_q4(e, s, a_q4, at(gr.qr, 0), at(gr.tail_k_q4, tl), at(gr.tail_v_q4, tl),
+                at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
+            e.barrier()?
+            gr.attn.enc_merge(e, s, a_q4, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
+        }
+        e.barrier()?
+        gr.ops.enc_mul_sigmoid(e, at(gr.att, 0), at(gr.att_gate, 0), n * hd)?
+        e.barrier()?
+        gr.mat(e, ly.attn_output, gr.att, gr.o, n, false)?
+        e.barrier()?
+        gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), n, c.n_embd, c.post_norm_eps)?
+        e.barrier()?
+        gr.enc_ffn(e, li, n, false)?
+    }
+    if head {
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
+        e.barrier()?
+        gr.ops.enc_scale_softcap(e, at(gr.logits, 0), n * c.n_vocab, c.logit_scale, c.logit_softcap)?
+        e.barrier()?
+        gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
+    }
+}
+
+/// One decode step for `n_rows` rows. Returns the argmax token of each row.
+pub fn Graph.decode_step(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    gr.put_decode(tokens, positions, tail_lens, n_rows)?
+    let e = gr.g.begin()?
+    gr.enc_decode(e, 0, gr.layers.len(), true)?
+    gr.finish(e)?
+    gr.io.clear()
+    for _i in 0u32..n_rows { gr.io.push_u32_le(0) }
+    gr.argmax.read(0, mut gr.io)?
+    [std.bytes.load_u32_le(gr.io, i.to_u64() * 4) for i in 0u32..n_rows]
+}
+
+/// Reads back the scaled + softcapped float32 logits for row `row` after `decode_step`.
+pub fn Graph.read_logits(gr: Graph, row: u32) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let nv = gr.config.n_vocab.to_u64()
+    read_f32(gr.logits, row.to_u64() * nv * 4, nv)?
+}
+
+/// Runs one decode step and returns full float32 logits for row 0 (used for non-greedy sampling).
+pub fn Graph.decode_logits_one(mut gr: Graph, tok: u32, pos: u32, tail_len: u32) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let _top = gr.decode_step([tok], [pos], [tail_len], 1)?
+    gr.read_logits(0)?
+}
+
+/// `decode_step` with optional `ignore_eos` override.
+pub fn Graph.decode_step_ex(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32, ignore_eos: bool) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let out = gr.decode_step(tokens, positions, tail_lens, n_rows)?
+    if !ignore_eos { return out }
+    let c = gr.config
+    let nv = c.n_vocab.to_u64()
+    for a in 0u64..out.len() {
+        if is_eog(c, out[a]) {
+            let row = read_f32(gr.logits, a * nv * 4, nv)?
+            let best: u32 = 0
+            let best_v = std.f32.from_bits(0xFF800000u32)
+            for t in 0u64..nv {
+                let id = t.to_u32()
+                if !is_eog(c, id) && row[t] > best_v {
+                    best = id
+                    best_v = row[t]
+                }
+            }
+            out[a] = best
+        }
+    }
+    out
+}
+
+/// Diagnostic forward pass: prefill `tokens[0..n-1]`, run the last token through decode as tail 0,
+/// returning layer 0 hidden states for all `n` tokens and the last token's logits.
+pub fn Graph.debug_forward(mut gr: Graph, tokens: [u32]) -> DebugOut needs { GpuSys } fails { GpuError } {
+    let n = tokens.len()
+    if n < 1 { fail GpuError { message: "debug_forward needs at least 1 token" } }
+    let c = gr.config
+    let ne = c.n_embd.to_u64()
+    let nl = gr.layers.len()
+    if gr.prefix_len.to_u64() + n - 1 > gr.cap_p.to_u64() { fail GpuError { message: "debug_forward overflows the shared cache" } }
+    gr.ensure_q4_capacity(gr.prefix_len + (n - 1).to_u32())?
+    let layer0: Vec<f32> = []
+    let i: u64 = 0
+    while i < n - 1 {
+        let end = if i + PREFILL_CHUNK.to_u64() < n - 1 { i + PREFILL_CHUNK.to_u64() } else { n - 1 }
+        let cn = (end - i).to_u32()
+        let pos0 = gr.prefix_len
+        gr.put_prefill(tokens[i..end], pos0)?
+        let e = gr.g.begin()?
+        gr.enc_prefill(e, cn, pos0, 0, 1, false)?
+        gr.finish(e)?
+        for x in read_f32(gr.x, 0, cn.to_u64() * ne)? { layer0.push(x) }
+        if nl > 1 {
+            let e2 = gr.g.begin()?
+            gr.enc_prefill(e2, cn, pos0, 1, nl, false)?
+            gr.finish(e2)?
+        }
+        gr.prefix_len += cn
+        i = end
+    }
+    let pos = gr.prefix_len
+    gr.put_decode([tokens[n - 1]], [pos], [1u32], 1)?
+    let e = gr.g.begin()?
+    gr.enc_decode(e, 0, 1, nl == 1)?
+    gr.finish(e)?
+    for x in read_f32(gr.x, 0, ne)? { layer0.push(x) }
+    if nl > 1 {
+        let e2 = gr.g.begin()?
+        gr.enc_decode(e2, 1, nl, true)?
+        gr.finish(e2)?
+    }
+    let logits = read_f32(gr.logits, 0, c.n_vocab.to_u64())?
+    DebugOut { layer0: layer0, logits: logits }
+}
+
+/// Saves the shared hybrid KV cache (SWA FP16 ring + Global INT4) to a binary snapshot on disk.
+/// Only the live Global tokens `0..prefix_len` and the SWA ring (`cap_p_swa`) are persisted.
+pub fn Graph.save_prefix(gr: Graph, path: str) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let c = gr.config
+    let n_swa = c.n_swa_layers.to_u64()
+    let n_glob = c.n_global_layers.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let tok_bytes = kv_q4_tok_bytes(c.head_dim).to_u64()
+    let swa_bytes = 2 * n_swa * gd * gr.cap_p_swa.to_u64()
+    let q4_live_layer_bytes = c.kv_heads.to_u64() * gr.prefix_len.to_u64() * tok_bytes
+    let q4_total_bytes = n_glob * q4_live_layer_bytes
+    let total = SNAPSHOT_HDR_BYTES + 2 * swa_bytes + 2 * q4_total_bytes
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push_u64_le(SNAPSHOT_MAGIC)
+    out.push_u32_le(c.layers)
+    out.push_u32_le(c.n_swa_layers)
+    out.push_u32_le(c.n_global_layers)
+    out.push_u32_le(c.kv_heads)
+    out.push_u32_le(c.head_dim)
+    out.push_u32_le(c.swa_window)
+    out.push_u32_le(gr.prefix_len)
+    out.push_u32_le(gr.cap_p_swa)
+    out.push_u64_le(swa_bytes)
+    out.push_u64_le(q4_total_bytes)
+    out.push_u64_le(0u64)
+    // SWA K and V rings (raw FP16)
+    if swa_bytes > 0 {
+        let tmp: Vec<u8> = Vec.filled(swa_bytes, 0u8)
+        gr.shared_k_swa.read(0, mut tmp)?
+        for b in tmp { out.push(b) }
+        gr.shared_v_swa.read(0, mut tmp)?
+        for b in tmp { out.push(b) }
+    }
+    // Global K and V (packed to live prefix_len per (layer, kv_head))
+    if q4_total_bytes > 0 {
+        let row_live = gr.prefix_len.to_u64() * tok_bytes
+        let row_cap = gr.alloc_p_q4.to_u64() * tok_bytes
+        let tmp: Vec<u8> = Vec.filled(row_live, 0u8)
+        for li in 0u64..n_glob {
+            for g in 0u64..c.kv_heads.to_u64() {
+                let off = (li * c.kv_heads.to_u64() + g) * row_cap
+                gr.shared_k_q4.read(off, mut tmp)?
+                for b in tmp { out.push(b) }
+            }
+        }
+        for li in 0u64..n_glob {
+            for g in 0u64..c.kv_heads.to_u64() {
+                let off = (li * c.kv_heads.to_u64() + g) * row_cap
+                gr.shared_v_q4.read(off, mut tmp)?
+                for b in tmp { out.push(b) }
+            }
+        }
+    }
+    try { std.sys.Fs.write(path, out)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write prefix snapshot $path" }
+    }
+}
+
+/// Loads a shared prefix KV snapshot from disk into `gr`, setting `gr.prefix_len`.
+pub fn Graph.load_prefix(mut gr: Graph, path: str) -> u32 needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot read prefix snapshot $path" }
+    }
+    if data.len() < SNAPSHOT_HDR_BYTES { fail GpuError { message: "truncated prefix snapshot $path" } }
+    let magic = std.bytes.load_u64_le(data, 0)
+    if magic != SNAPSHOT_MAGIC { fail GpuError { message: "invalid prefix snapshot magic in $path" } }
+    let c = gr.config
+    let layers = std.bytes.load_u32_le(data, 8)
+    let n_swa = std.bytes.load_u32_le(data, 12)
+    let n_glob = std.bytes.load_u32_le(data, 16)
+    let kv_heads = std.bytes.load_u32_le(data, 20)
+    let head_dim = std.bytes.load_u32_le(data, 24)
+    let swa_win = std.bytes.load_u32_le(data, 28)
+    let plen = std.bytes.load_u32_le(data, 32)
+    let snap_cap_p_swa = std.bytes.load_u32_le(data, 36)
+    let swa_bytes = std.bytes.load_u64_le(data, 40)
+    let q4_total_bytes = std.bytes.load_u64_le(data, 48)
+    if layers != c.layers || n_swa != c.n_swa_layers || n_glob != c.n_global_layers || kv_heads != c.kv_heads || head_dim != c.head_dim || swa_win != c.swa_window {
+        fail GpuError { message: "prefix snapshot $path does not match model geometry" }
+    }
+    if plen > gr.cap_p {
+        fail GpuError { message: "prefix snapshot length $plen exceeds Graph max_prefix (${gr.cap_p})" }
+    }
+    gr.ensure_q4_capacity(plen)?
+    if data.len() != SNAPSHOT_HDR_BYTES + 2 * swa_bytes + 2 * q4_total_bytes {
+        fail GpuError { message: "prefix snapshot $path size mismatch" }
+    }
+    let cur: u64 = SNAPSHOT_HDR_BYTES
+    if swa_bytes > 0 {
+        if snap_cap_p_swa == gr.cap_p_swa {
+            gr.shared_k_swa.write(0, data.view_of()[cur..cur + swa_bytes])?
+            cur += swa_bytes
+            gr.shared_v_swa.write(0, data.view_of()[cur..cur + swa_bytes])?
+            cur += swa_bytes
+        } else {
+            // Re-index active SWA tokens into this Graph's ring capacity.
+            let k_base = cur
+            let v_base = cur + swa_bytes
+            let start_tok = if c.swa_window > 0 && plen > c.swa_window { plen - c.swa_window } else { 0u32 }
+            let d_bytes = 2 * c.head_dim.to_u64()
+            for li in 0u64..c.n_swa_layers.to_u64() {
+                for g in 0u64..c.kv_heads.to_u64() {
+                    let src_head = (li * c.kv_heads.to_u64() + g) * snap_cap_p_swa.to_u64() * d_bytes
+                    let dst_head = (li * c.kv_heads.to_u64() + g) * gr.cap_p_swa.to_u64() * d_bytes
+                    for t in start_tok..plen {
+                        let s_slot = (t % snap_cap_p_swa).to_u64() * d_bytes
+                        let d_slot = (t % gr.cap_p_swa).to_u64() * d_bytes
+                        gr.shared_k_swa.write(dst_head + d_slot, data.view_of()[k_base + src_head + s_slot..k_base + src_head + s_slot + d_bytes])?
+                        gr.shared_v_swa.write(dst_head + d_slot, data.view_of()[v_base + src_head + s_slot..v_base + src_head + s_slot + d_bytes])?
+                    }
+                }
+            }
+            cur += 2 * swa_bytes
+        }
+    }
+    if q4_total_bytes > 0 {
+        let tok_bytes = kv_q4_tok_bytes(c.head_dim).to_u64()
+        let row_live = plen.to_u64() * tok_bytes
+        let row_cap = gr.alloc_p_q4.to_u64() * tok_bytes
+        for li in 0u64..c.n_global_layers.to_u64() {
+            for g in 0u64..c.kv_heads.to_u64() {
+                let off = (li * c.kv_heads.to_u64() + g) * row_cap
+                gr.shared_k_q4.write(off, data.view_of()[cur..cur + row_live])?
+                cur += row_live
+            }
+        }
+        for li in 0u64..c.n_global_layers.to_u64() {
+            for g in 0u64..c.kv_heads.to_u64() {
+                let off = (li * c.kv_heads.to_u64() + g) * row_cap
+                gr.shared_v_q4.write(off, data.view_of()[cur..cur + row_live])?
+                cur += row_live
+            }
+        }
+    }
+    gr.prefix_len = plen
+    plen
+}

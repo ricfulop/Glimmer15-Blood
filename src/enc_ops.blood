@@ -13,6 +13,7 @@ pub struct OpsPipes {
     priv rms_norm_noweight: Pipe
     priv rms_norm: Pipe
     priv post_norm_add: Pipe
+    priv post_norm_add_rms_norm: Pipe
     priv add_rms_norm: Pipe
     priv qk_rms_norm: Pipe
     priv rope_q: Pipe
@@ -38,6 +39,7 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         rms_norm_noweight: g.pipeline("rms_norm_noweight", c)?,
         rms_norm: g.pipeline("rms_norm", c)?,
         post_norm_add: g.pipeline("post_norm_add", c)?,
+        post_norm_add_rms_norm: g.pipeline("post_norm_add_rms_norm", c)?,
         add_rms_norm: g.pipeline("add_rms_norm", c)?,
         qk_rms_norm: g.pipeline("qk_rms_norm", c)?,
         rope_q: g.pipeline("rope_q", c)?,
@@ -97,6 +99,20 @@ pub fn OpsPipes.enc_post_norm_add(p: OpsPipes, e: Enc, x: At, res: At, w_post: A
     e.buf(1, res.buf, res.off)?
     e.buf(2, w_post.buf, w_post.off)?
     e.params(3, [n, n_embd, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Fused post-norm residual add + next RMSNorm:
+///   x[row] += rms_norm(res[row], post_eps) * w_post
+///   out[row] = rms_norm(x[row], norm_eps) * w_next
+pub fn OpsPipes.enc_post_norm_add_rms_norm(p: OpsPipes, e: Enc, x: At, res: At, w_post: At, w_next: At, out: At, n: u32, n_embd: u32, post_eps: f32, norm_eps: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.post_norm_add_rms_norm)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, res.buf, res.off)?
+    e.buf(2, w_post.buf, w_post.off)?
+    e.buf(3, w_next.buf, w_next.off)?
+    e.buf(4, out.buf, out.off)?
+    e.params(5, [n, n_embd, post_eps.to_bits(), norm_eps.to_bits()])?
     e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
 

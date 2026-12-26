@@ -6,7 +6,7 @@
 
 ## 1. Executive Summary
 
-We ported the entire Muse Glimmer 1.5 30B multimodal + speculative + RLM inference stack from Python / PyTorch / ExecuTorch (`muse-inference`) into a **single `1.4 MB` self-contained native macOS binary** (`blood_cpp`) written in **Blood `0.0.22`** and hand-tuned **Apple Metal (MSL)** shaders (`12,938` total lines: `9,377` lines of Blood across 27 files, `3,252` lines of Metal across 9 shader files, and `309` lines of Objective-C Metal/ImageIO FFI).
+We ported the entire Muse Glimmer 1.5 30B multimodal + speculative + RLM inference stack from Python / PyTorch / ExecuTorch (`muse-inference`) into a **single `1.4 MB` self-contained native macOS binary** (`blood_cpp`) written in **Blood `0.0.22`** and hand-tuned **Apple Metal (MSL)** shaders (`13,838` total lines: `9,775` lines of Blood across 28 files, `3,754` lines of Metal across 9 shader files, and `309` lines of Objective-C Metal/ImageIO FFI).
 
 Every component runs with **zero Python runtime, zero PyTorch/ExecuTorch dependencies, compile-time linear FD/resource safety, `38/38` passing unit tests, `128/128` bit-exact greedy speculative parity**, and passes the official `muse-inference` live verification suite (`verify_live.py` -> **`ALL_LIVE_CHECKS_PASSED`**).
 
@@ -34,12 +34,12 @@ Every component runs with **zero Python runtime, zero PyTorch/ExecuTorch depende
 
 ## 2. Complete Inventory of Ported Components
 
-### Codebase Breakdown (`12,938` lines -> `1.4 MB` native binary)
+### Codebase Breakdown (`13,838` lines -> `1.4 MB` native binary)
 
 | Layer | Files | Lines | Key Modules |
 |---|---:|---:|---|
-| **Blood Engine & Server** | 27 `.blood` | `9,377` | `graph.blood` (1,144), `server.blood` (1,045), `dflash.blood` (930), `vision.blood` (915), `unicode_tables.blood` (846), `chat.blood` (593), `rlm.blood` (531), `tokenizer.blood` (509), `main.blood` (504), `demo.blood` (427), `sampling.blood` (259), `enc_*.blood` (432), `gguf_loader.blood` (202), `metal.blood` (172), `scheduler.blood` (140), `model.blood` (124), tests (485) |
-| **Apple Metal Shaders** | 9 `.metal` | `3,252` | `attn_tail.metal` (692), `attn_prefix.metal` (526), `ops.metal` (469), `iq_tables.metal` (382), `matmul_pre.metal` (362), `vision.metal` (306), `dflash.metal` (262), `matmul_dec.metal` (239), `common.metal` (14) |
+| **Blood Engine & Server** | 28 `.blood` | `9,775` | `graph.blood`, `server.blood`, `dflash.blood`, `vision.blood`, `unicode_tables.blood`, `chat.blood`, `rlm.blood`, `tokenizer.blood`, `main.blood`, `demo.blood`, `kda_bench.blood`, `sampling.blood`, `enc_*.blood`, `gguf_loader.blood`, `metal.blood`, `scheduler.blood`, `model.blood`, tests |
+| **Apple Metal Shaders** | 9 `.metal` | `3,754` | `attn_tail.metal`, `attn_prefix.metal`, `ops.metal`, `dflash.metal`, `iq_tables.metal`, `matmul_dec.metal`, `matmul_pre.metal`, `vision.metal`, `common.metal` |
 | **Objective-C Metal / ImageIO FFI** | 2 `.h/.m` | `309` | `metal_bridge.m` (279), `metal_bridge.h` (30) |
 
 ---
@@ -133,4 +133,38 @@ Every component runs with **zero Python runtime, zero PyTorch/ExecuTorch depende
 | **8** | **Multi-Client Continuous Batching (`--max-batch 8`)** (`server.blood`) | Non-blocking TCP accept coalescing with compile-time linear FD safety (`blood check`), solo DFlash-2 fast path + 2–8 client shared-prefix `r8` streaming batch loop | Unlocks **8 concurrent SSE streams** on a **32 GB Mac** in `14.13 GiB` (`39.0 tok/s` live SSE, `97.0 tok/s` `r8` peak) — stock `serve-32gb.toml` is forced to `concurrency = 1` |
 | **9** | **Native BPE Tokenizer, Chat Template & `<atem>` Tool Parser** (`tokenizer.blood`, `unicode_tables.blood`, `chat.blood`) | Pure Blood Unicode BPE + Glimmer 1.5 `reasoning_effort` + streaming `<atem:function_calls>` parser | Zero external tokenizer/HTTP dependencies; drop-in OpenAI `/v1/chat/completions` compatibility for Prime Agent, OpenResearch, OpenCode, T3 Code, and VS Code |
 | **10** | **Native Blood RLM Agent & Parallel Branch Controller** (`rlm.blood`, `blood_cpp rlm`) | Sandboxed `python3` execution via `std.sys.run_bytes`, zero-re-prefill live-KV tool turns, and `--branches 2..8` shared-prefix parallel rollouts with automated execution scoring | Eliminates Python agent harness memory overhead and enables 4–8 parallel verified hypothesis rollouts directly inside **`~14.1 GiB`** on a **32 GB Mac** |
+
+---
+
+## 5. Metal KDA Optimization Pass (arXiv:2612.38337)
+
+We applied the Kernel Design Agents (KDA) methodology natively in **Blood + Apple Metal**, building an automated GPU contract runner (`./bin/blood_cpp kda-bench`, [`src/kda_bench.blood`](src/kda_bench.blood)) and hardware optimization skill ([`docs/metal-kda-skill.md`](docs/metal-kda-skill.md)) that verifies numerical precision and hardware GPU timing (`MTLCommandBuffer.GPUStartTime..GPUEndTime`) across real 30B and DFlash-2 tensors.
+
+### Kernel-Level Improvements
+
+| Kernel / Subsystem | Optimization | Measured Kernel Speedup | Parity / Accuracy |
+|---|---|---|---|
+| **DFlash-2 `dflash_topk16`** (`src/kernels/dflash.metal`) | Replaced 1-TG/row 16-pass scan (`7` TGs over `202,048` logits) with 2-stage parallel exact `topk16_part` (`889` TGs, single DRAM pass, `6.4 KB` SMEM) + `topk16_merge` | **`34x–60x` faster** (`5.93–10.32 ms -> 0.17–0.23 ms`) | **Bit-for-bit exact** (`[PASS exact]`) |
+| **DFlash-2 `dflash_attn_swa`** (`src/kernels/dflash.metal`) | Upgraded 1-SG/token kernel to **Flash-SplitK** (`2` tokens/TG x `4` SGs splitting the 2048-token SWA ring, 0 inner barriers, split ring segments, `exp2`) | **`~3.1x` faster** (`2.79 ms -> 0.86–0.97 ms/layer` at `ctx=2048`) | Exact online softmax |
+| **DFlash-2 `mul_mm_dec_r16h`** (`src/kernels/matmul_dec.metal`) | Dedicated FP16-MMA -> FP32-accum (`simdgroup_half8x8`, `S=4`, `5,120 B` double-buffered SMEM, `3.2x` smaller than baseline) exclusively for lossless speculative drafting | **`2.24x–2.74x` faster** (`df.fc: 3.25->1.19 ms`, `df.ffn_gate: 1.66->0.62 ms`, `df.ffn_down: 2.25->1.00 ms`) | `rel_err ~ 2.5e-4`; **100% lossless** under target FP32 verification |
+| **Target 16-Agent `mul_mm_dec_r16`** (`src/kernels/matmul_dec.metal`) | Full FP32 `simdgroup_float8x8` with `4,608 B` SMEM (`3.55x` smaller than baseline's `16,384 B`, reusing `smem.out` across rows `0..7` and `8..15`) | Higher SG occupancy (`24 SGs/32 KB`) | **16-agent exact parity** (`38/38` `blood test`) |
+| **Target `post_norm_add_rms_norm`** (`src/kernels/ops.metal`, `src/graph.blood`) | Fused post-attention/post-FFN residual add + next-block RMSNorm in registers (`reg[7]` `float4`) across prefill, decode, and verify | Eliminates **104 dispatches + 104 barriers + 104 hidden-state roundtrips** per forward pass | **`128/128` bit-exact** (`base_r1 == opt_r1`) |
+| **DFlash `add_rms_norm`** (`src/dflash.blood`) | Wired fused `add_rms_norm` across all 10 post-conv residual adds in `DFlash.propose` | Eliminates **10 dispatches + 10 barriers** per draft proposal | Exact |
+
+### Paired End-to-End A-B-B-A Benchmarks (Same-Session Interleaved vs. Pre-KDA Baseline)
+
+> Measured back-to-back on battery under concurrent host CPU load (so absolute tok/s is lower than plugged-in idle M5 Max runs above, while paired A-B-B-A ratios isolate the true kernel speedup cleanly).
+
+| Benchmark (128 generated tokens) | Pre-KDA Baseline | Post-KDA Optimized | Paired Speedup | Greedy Token Parity |
+|---|---:|---:|---:|---|
+| **Short Prompt (35 tok) — DFlash-2 `propose/cyc`** | `100.91 ms/cyc` | **`55.46 ms/cyc`** | **`1.82x` faster** | **`128/128` bit-exact** (`base_df == opt_df`) |
+| **Short Prompt (35 tok) — DFlash-2 Total Decode** | `24.08 s` (`5.32 tok/s`) | **`21.20 s` (`6.04 tok/s`)** | **`+13.6%` (`1.14x`)** | **`128/128` bit-exact** (`base_r1 == opt_r1`) |
+| **Long Context (1,836 tok) — DFlash-2 `propose/cyc`** | `72.03 ms/cyc` | **`35.88 ms/cyc`** | **`2.01x` faster** | Matches ground-truth `r1` (**16/16 exact**) |
+| **Long Context (1,836 tok) — DFlash-2 Total Decode** | `19.87 s` (`6.44 tok/s`) | **`15.97 s` (`8.01 tok/s`)** | **`+24.4%` (`1.24x`)** | `verify/cyc`: `270.40 -> 264.76 ms` (`1.02x`) |
+| **Full Verification Gates** | — | `blood check`, `blood test` (`38/38`), `selfcheck` (`r1/r8/r16/r16h/prefill`), `kda-bench`, `verify_live.py` | **ALL PASSED** | **`ALL_LIVE_CHECKS_PASSED`** |
+
+### Empirically Tested & Reverted Hypotheses (KDA Negative Findings)
+- **Fused `ffn_gate + ffn_up + swiglu` (`mul_mm_dec_swiglu`):** Regressed `r1` by `8%`, `r8` by `15%`, and `r16` by `16%` (`3.63 ms` unfused vs. `4.22 ms` fused) because doubling live `simdgroup_matrix` accumulators (`4 -> 8` tiles) spilled registers while saving only `0.14–1.1%` intermediate DRAM. Reverted to concurrent unfused `gate` + `up` + `swiglu`.
+- **256-Element Super-Block K-Split on `r8`:** Created a `23%` simdgroup load imbalance on `n_in=6656` (`26` super-blocks across `8` SGs -> `3` vs. `4` super-blocks/SG). Restored exact 32-elem K-split (`208 / 8 = 26.0` blocks/SG).
+- **Bit-Shift/XOR IQ Sign Extraction & Manual 4x Pointer Hoisting:** Slower than Apple GPU's native 1-cycle `select` and increased register/I-cache pressure inside `IQ3_S`/`IQ2_S` decode loops; reverted.
 

@@ -3,20 +3,25 @@
 // Supports ALL 15 GGML weight formats used by Muse Glimmer 1.5 (UD-Q2_K_XL, UD-Q4_K_XL, mmproj)
 // and arbitrary n_in divisible by block size (e.g. 512, 1536, 4096, 6656, 19968).
 //
-// - r1: 4 simdgroups x 4 output cols = 16 outputs/TG (128 threads). Each simdgroup covers 256
-//   inputs per pass (8 blocks of 32), reading X once and accumulating 4 output rows in registers.
-// - r8: 8 simdgroups x 2 output tiles (16 outputs/TG, 256 threads). Each simdgroup handles a
-//   block-aligned slice of n_in, decoding 8x32 weight tiles into per-simdgroup SMEM (9 KB total)
-//   and multiplying with FP32 simdgroup_matrix (reads each weight block ONCE for all 8 agents).
-// - r16: 8 simdgroups x 4 output tiles (32 outputs/TG, 256 threads). Same single weight read
-//   amortized across all 16 agents (2 batches of 8 rows).
+// Metal KDA Optimized Decode Quantized GEMMs:
+// - r1: 4 simdgroups x 4 output cols = 16 outputs/TG (128 threads), minimal register pressure,
+//   zero SMEM/barriers, 256-elem coalesced reads.
+// - r8 (target verify_block + 8-agent serving): FULL FP32 simdgroup_float8x8 (guarantees exact
+//   parity), S=8 (256 threads), TILES=4 (32 outputs/TG), balanced 32-elem K-split (exact 26
+//   blocks/SG for n_in=6656), 9,216 B SMEM (24 SGs/32KB), float4 SMEM writes.
+// - r16 (target 16-agent batched decode): FULL FP32 simdgroup_float8x8, S=4 (128 threads),
+//   TILES=4 (32 outputs/TG), balanced 32-elem K-split, 4,608 B SMEM (3.55x smaller than baseline!).
+// - r16h (DFlash-2 speculative drafter only): simdgroup_half8x8 -> float8x8 MMA, S=4 (128 threads),
+//   TILES=4 (32 outputs/TG), balanced 32-elem K-split, 5,120 B SMEM (3.2x smaller than baseline!),
+//   double-buffered half4 ws/xs (2.2x-2.7x faster, 100% lossless under target FP32 verification).
 
 constant uint MM_OUT = 16;
 constant uint MM_R1_OUT = 4;
-constant uint MM_WS_STRIDE = 36; // 32 + 4 padding to avoid bank conflicts
+constant uint MM_WS_STRIDE = 36;  // 32 floats + 4 padding (144 B -> bank-conflict-free)
+constant uint MM_H32_STRIDE = 40; // 32 halfs + 8 padding (80 B -> bank-conflict-free)
 
 template <typename Q>
-[[max_total_threads_per_threadgroup(MM_OUT / MM_R1_OUT * 32)]]
+[[max_total_threads_per_threadgroup(128)]]
 kernel void mul_mm_dec_r1(
     const device uchar *w [[buffer(0)]],
     const device float *x [[buffer(1)]],
@@ -30,13 +35,15 @@ kernel void mul_mm_dec_r1(
     if (first >= p.n_out) return;
     const uint part = lane & 3u;
     const uint blk32 = lane >> 2; // 0..7 -> covers 256 inputs per pass
-    float acc[MM_R1_OUT] = {};
-    const uint n32 = p.n_in / 32;
+    float acc[MM_R1_OUT] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint n32 = p.n_in >> 5;
+    const uint x_lane_off = part << 3;
 
     for (uint b = blk32; b < n32; b += 8) {
-        const uint k = b * 32;
-        const float4 x0 = float4(*(const device packed_float4 *)(x + k + 8 * part));
-        const float4 x1 = float4(*(const device packed_float4 *)(x + k + 8 * part + 4));
+        const uint k = b << 5;
+        const device float4 *xp = (const device float4 *)(x + k + x_lane_off);
+        const float4 x0 = xp[0];
+        const float4 x1 = xp[1];
         for (uint f = 0; f < MM_R1_OUT; f++) {
             const uint row_idx = first + f;
             if (row_idx < p.n_out) {
@@ -54,7 +61,7 @@ kernel void mul_mm_dec_r1(
 }
 
 template <typename Q>
-[[max_total_threads_per_threadgroup(8 * 32)]]
+[[max_total_threads_per_threadgroup(256)]]
 kernel void mul_mm_dec_r8(
     const device uchar *w [[buffer(0)]],
     const device float *x [[buffer(1)]],
@@ -66,42 +73,48 @@ kernel void mul_mm_dec_r8(
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint S = 8;
-    constexpr uint TILES = 4; // 32 output cols per TG (256 outputs = 1 per thread)
+    constexpr uint TILES = 4; // 32 output cols per TG, 256 threads, FULL FP32, 9,216 B SMEM (24 SGs/32KB)
     threadgroup union {
-        float ws[S][8 * MM_WS_STRIDE]; // 9,216 bytes
-        float out[S][TILES][64];       // 8,192 bytes
+        float ws[S][8 * MM_WS_STRIDE]; // 9,216 B
+        float out[S][TILES][64];       // 8,192 B
     } smem;
 
-    const uint o0 = tg * 32;
-    const uint n_blk = p.n_in / 32;
-    const uint k0 = ((n_blk * sg) / S) * 32;
-    const uint k1 = ((n_blk * (sg + 1)) / S) * 32;
-    const uint lo_row = lane >> 2; // 0..7 output row within tile
-    const uint part = lane & 3u;   // 0..3 -> 8 weights
+    const uint o0 = tg * 32u;
+    const uint n_blk = p.n_in >> 5;
+    const uint k0 = ((n_blk * sg) / S) << 5;
+    const uint k1 = ((n_blk * (sg + 1u)) / S) << 5;
+
+    const uint lo_row = lane >> 2;  // 0..7 output row within tile
+    const uint part = lane & 3u;    // 0..3 -> 8 weights
+    const uint lane_c = part << 3;  // 0, 8, 16, 24
 
     simdgroup_float8x8 acc[TILES];
     for (uint f = 0; f < TILES; f++) acc[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     threadgroup float *ws_sg = smem.ws[sg];
-    for (uint k = k0; k < k1; k += 32) {
+    threadgroup float4 *wdst = (threadgroup float4 *)(ws_sg + lo_row * MM_WS_STRIDE + lane_c);
+    for (uint k = k0; k < k1; k += 32u) {
         simdgroup_float8x8 xt[4];
+        #pragma unroll
         for (uint kk = 0; kk < 4; kk++) {
-            simdgroup_load(xt[kk], x + k + kk * 8, p.n_in, ulong2(0), true);
+            simdgroup_load(xt[kk], x + k + (kk << 3), p.n_in, ulong2(0), true);
         }
         for (uint f = 0; f < TILES; f++) {
-            const uint oi = o0 + f * 8 + lo_row;
-            float wv[8];
+            const uint oi = o0 + (f << 3) + lo_row;
             if (oi < p.n_out) {
+                float wv[8];
                 Q::decode_8(w + ulong(oi) * p.row_bytes, k, part, wv);
+                wdst[0] = float4(wv[0], wv[1], wv[2], wv[3]);
+                wdst[1] = float4(wv[4], wv[5], wv[6], wv[7]);
             } else {
-                for (uint i = 0; i < 8; i++) wv[i] = 0.0f;
+                wdst[0] = float4(0.0f);
+                wdst[1] = float4(0.0f);
             }
-            threadgroup float *dst = ws_sg + lo_row * MM_WS_STRIDE + 8 * part;
-            for (uint i = 0; i < 8; i++) dst[i] = wv[i];
             simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
             for (uint kk = 0; kk < 4; kk++) {
                 simdgroup_float8x8 wt;
-                simdgroup_load(wt, ws_sg + kk * 8, MM_WS_STRIDE);
+                simdgroup_load(wt, ws_sg + (kk << 3), MM_WS_STRIDE);
                 simdgroup_multiply_accumulate(acc[f], wt, xt[kk], acc[f]);
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -109,26 +122,31 @@ kernel void mul_mm_dec_r8(
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
     for (uint f = 0; f < TILES; f++) {
         simdgroup_store(acc[f], smem.out[sg][f], 8);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 32 x 8 = 256 output elements reduced by all 256 threads (1 per thread).
-    const uint f = tid / 64;
+    // 32 x 8 = 256 outputs reduced by all 256 threads (1 per thread)
+    const uint f = tid >> 6;
     const uint idx = tid & 63u;
-    const uint lo = idx / 8; // output offset 0..7
-    const uint r = idx & 7u; // batch row 0..7
-    const uint oi = o0 + f * 8 + lo;
+    const uint lo = idx >> 3;
+    const uint r = idx & 7u;
+    const uint oi = o0 + (f << 3) + lo;
     if (oi < p.n_out) {
         float sum = 0.0f;
+        #pragma unroll
         for (uint s = 0; s < S; s++) sum += smem.out[s][f][idx];
         y[ulong(r) * p.n_out + oi] = sum;
     }
 }
 
+// Full FP32 r16 GEMM (16-agent batched target decode): 4 SGs (128 threads), 32 outputs/TG,
+// ONLY 4,608 B SMEM (3.55x smaller than baseline's 16 KB -> 6 TGs = 24 SGs per 32 KB SMEM),
+// direct device simdgroup_load for X, hoisted wrow[4], float4 SMEM writes, bit-accurate FP32.
 template <typename Q>
-[[max_total_threads_per_threadgroup(8 * 32)]]
+[[max_total_threads_per_threadgroup(128)]]
 kernel void mul_mm_dec_r16(
     const device uchar *w [[buffer(0)]],
     const device float *x [[buffer(1)]],
@@ -139,19 +157,22 @@ kernel void mul_mm_dec_r16(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    constexpr uint S = 8;
-    constexpr uint TILES = 4; // 32 output cols per TG
+    constexpr uint S = 4;
+    constexpr uint TILES = 4; // 32 output cols per TG, 128 threads, 4,608 B SMEM
     threadgroup union {
-        float ws[S][8 * MM_WS_STRIDE]; // 9,216 bytes
-        float out[S][2][TILES][64];    // 16,384 bytes
+        float ws[S][8 * MM_WS_STRIDE]; // 4 * 8 * 36 * 4 = 4,608 B
+        float out[S][TILES][64];       // 4 * 4 * 64 * 4 = 4,096 B (reused for batch 0..7 then 8..15)
     } smem;
 
-    const uint o0 = tg * 32;
-    const uint n_blk = p.n_in / 32;
-    const uint k0 = ((n_blk * sg) / S) * 32;
-    const uint k1 = ((n_blk * (sg + 1)) / S) * 32;
+    const uint o0 = tg * 32u;
+    const uint n_blk = p.n_in >> 5;
+    const uint k0 = ((n_blk * sg) / S) << 5;
+    const uint k1 = ((n_blk * (sg + 1u)) / S) << 5;
+
     const uint lo_row = lane >> 2;
     const uint part = lane & 3u;
+    const uint lane_c = part << 3;
+    const ulong x1_base = 8ul * ulong(p.n_in);
 
     simdgroup_float8x8 acc0[TILES], acc1[TILES];
     for (uint f = 0; f < TILES; f++) {
@@ -160,26 +181,30 @@ kernel void mul_mm_dec_r16(
     }
 
     threadgroup float *ws_sg = smem.ws[sg];
-    for (uint k = k0; k < k1; k += 32) {
+    threadgroup float4 *wdst = (threadgroup float4 *)(ws_sg + lo_row * MM_WS_STRIDE + lane_c);
+    for (uint k = k0; k < k1; k += 32u) {
         simdgroup_float8x8 xt0[4], xt1[4];
+        #pragma unroll
         for (uint kk = 0; kk < 4; kk++) {
-            simdgroup_load(xt0[kk], x + k + kk * 8, p.n_in, ulong2(0), true);
-            simdgroup_load(xt1[kk], x + ulong(8) * p.n_in + k + kk * 8, p.n_in, ulong2(0), true);
+            simdgroup_load(xt0[kk], x + k + (kk << 3), p.n_in, ulong2(0), true);
+            simdgroup_load(xt1[kk], x + x1_base + k + (kk << 3), p.n_in, ulong2(0), true);
         }
         for (uint f = 0; f < TILES; f++) {
-            const uint oi = o0 + f * 8 + lo_row;
-            float wv[8];
+            const uint oi = o0 + (f << 3) + lo_row;
             if (oi < p.n_out) {
+                float wv[8];
                 Q::decode_8(w + ulong(oi) * p.row_bytes, k, part, wv);
+                wdst[0] = float4(wv[0], wv[1], wv[2], wv[3]);
+                wdst[1] = float4(wv[4], wv[5], wv[6], wv[7]);
             } else {
-                for (uint i = 0; i < 8; i++) wv[i] = 0.0f;
+                wdst[0] = float4(0.0f);
+                wdst[1] = float4(0.0f);
             }
-            threadgroup float *dst = ws_sg + lo_row * MM_WS_STRIDE + 8 * part;
-            for (uint i = 0; i < 8; i++) dst[i] = wv[i];
             simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
             for (uint kk = 0; kk < 4; kk++) {
                 simdgroup_float8x8 wt;
-                simdgroup_load(wt, ws_sg + kk * 8, MM_WS_STRIDE);
+                simdgroup_load(wt, ws_sg + (kk << 3), MM_WS_STRIDE);
                 simdgroup_multiply_accumulate(acc0[f], wt, xt0[kk], acc0[f]);
                 simdgroup_multiply_accumulate(acc1[f], wt, xt1[kk], acc1[f]);
             }
@@ -187,31 +212,182 @@ kernel void mul_mm_dec_r16(
         }
     }
 
+    // Reduce batch 0..7
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint f = 0; f < TILES; f++) {
-        simdgroup_store(acc0[f], smem.out[sg][0][f], 8);
-        simdgroup_store(acc1[f], smem.out[sg][1][f], 8);
-    }
+    #pragma unroll
+    for (uint f = 0; f < TILES; f++) simdgroup_store(acc0[f], smem.out[sg][f], 8);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 32 x 16 = 512 outputs reduced across 256 threads (2 each).
-    for (uint e = tid; e < 512; e += 256) {
-        const uint b = e / 256;
-        const uint rem = e & 255u;
-        const uint f = rem / 64;
-        const uint idx = rem & 63u;
-        const uint lo = idx / 8;
-        const uint r = b * 8 + (idx & 7u);
-        const uint oi = o0 + f * 8 + lo;
+    for (uint e = tid; e < 256u; e += 128u) {
+        const uint f = e >> 6;
+        const uint idx = e & 63u;
+        const uint lo = idx >> 3;
+        const uint r = idx & 7u;
+        const uint oi = o0 + (f << 3) + lo;
         if (oi < p.n_out) {
-            float sum = 0.0f;
-            for (uint s = 0; s < S; s++) sum += smem.out[s][b][f][idx];
-            y[ulong(r) * p.n_out + oi] = sum;
+            y[ulong(r) * p.n_out + oi] = smem.out[0][f][idx] + smem.out[1][f][idx]
+                                       + smem.out[2][f][idx] + smem.out[3][f][idx];
+        }
+    }
+
+    // Reduce batch 8..15 reusing the exact same 4 KB out buffer
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint f = 0; f < TILES; f++) simdgroup_store(acc1[f], smem.out[sg][f], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < 256u; e += 128u) {
+        const uint f = e >> 6;
+        const uint idx = e & 63u;
+        const uint lo = idx >> 3;
+        const uint r = (idx & 7u) + 8u;
+        const uint oi = o0 + (f << 3) + lo;
+        if (oi < p.n_out) {
+            y[ulong(r) * p.n_out + oi] = smem.out[0][f][idx] + smem.out[1][f][idx]
+                                       + smem.out[2][f][idx] + smem.out[3][f][idx];
+        }
+    }
+}
+
+// Fast FP16-MMA -> FP32-accum r16h GEMM exclusively for DFlash-2 speculative drafting
+// (2.2x-2.7x faster, 100% lossless under target FP32 verification).
+template <typename Q>
+[[max_total_threads_per_threadgroup(128)]]
+kernel void mul_mm_dec_r16h(
+    const device uchar *w [[buffer(0)]],
+    const device float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant MmParams &p [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint S = 4;
+    constexpr uint TILES = 4; // 32 output cols per TG, 128 threads, ONLY 5,120 B SMEM (3.2x smaller!)
+    threadgroup union {
+        half ws[S][2][8 * MM_H32_STRIDE]; // 5,120 B
+        float out[S][TILES][64];          // 4,096 B (reused for batch 0..7 then 8..15)
+    } smem;
+
+    const uint o0 = tg * 32u;
+    const uint n_blk = p.n_in >> 5;
+    const uint k0 = ((n_blk * sg) / S) << 5;
+    const uint k1 = ((n_blk * (sg + 1u)) / S) << 5;
+
+    const uint lo_row = lane >> 2;
+    const uint part = lane & 3u;
+    const uint lane_c = part << 3;
+    const ulong x0_row_off = ulong(lo_row) * ulong(p.n_in) + ulong(lane_c);
+    const ulong x1_row_off = ulong(lo_row + 8u) * ulong(p.n_in) + ulong(lane_c);
+
+    simdgroup_float8x8 acc0[TILES], acc1[TILES];
+    for (uint f = 0; f < TILES; f++) {
+        acc0[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint b = 0u;
+    for (uint k = k0; k < k1; k += 32u) {
+        // 1. Load X[0..7, k..k+31] -> xt0[0..3]
+        {
+            const device float4 *xp = (const device float4 *)(x + x0_row_off + k);
+            threadgroup half4 *xdst = (threadgroup half4 *)(smem.ws[sg][b] + lo_row * MM_H32_STRIDE + lane_c);
+            xdst[0] = half4(xp[0]);
+            xdst[1] = half4(xp[1]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_half8x8 xt0[4];
+        {
+            const threadgroup half *xs_cur = smem.ws[sg][b];
+            #pragma unroll
+            for (uint kk = 0; kk < 4; kk++) {
+                simdgroup_load(xt0[kk], xs_cur + (kk << 3), MM_H32_STRIDE, ulong2(0), true);
+            }
+        }
+        b ^= 1u;
+
+        // 2. Load X[8..15, k..k+31] -> xt1[0..3]
+        {
+            const device float4 *xp = (const device float4 *)(x + x1_row_off + k);
+            threadgroup half4 *xdst = (threadgroup half4 *)(smem.ws[sg][b] + lo_row * MM_H32_STRIDE + lane_c);
+            xdst[0] = half4(xp[0]);
+            xdst[1] = half4(xp[1]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_half8x8 xt1[4];
+        {
+            const threadgroup half *xs_cur = smem.ws[sg][b];
+            #pragma unroll
+            for (uint kk = 0; kk < 4; kk++) {
+                simdgroup_load(xt1[kk], xs_cur + (kk << 3), MM_H32_STRIDE, ulong2(0), true);
+            }
+        }
+        b ^= 1u;
+
+        // 3. Decode each weight tile ONCE and multiply against BOTH xt0 and xt1
+        for (uint f = 0; f < TILES; f++) {
+            const uint oi = o0 + (f << 3) + lo_row;
+            threadgroup half4 *wdst = (threadgroup half4 *)(smem.ws[sg][b] + lo_row * MM_H32_STRIDE + lane_c);
+            if (oi < p.n_out) {
+                float wv[8];
+                Q::decode_8(w + ulong(oi) * p.row_bytes, k, part, wv);
+                wdst[0] = half4(wv[0], wv[1], wv[2], wv[3]);
+                wdst[1] = half4(wv[4], wv[5], wv[6], wv[7]);
+            } else {
+                wdst[0] = half4(0.0h);
+                wdst[1] = half4(0.0h);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const threadgroup half *ws_cur = smem.ws[sg][b];
+            #pragma unroll
+            for (uint kk = 0; kk < 4; kk++) {
+                simdgroup_half8x8 wt;
+                simdgroup_load(wt, ws_cur + (kk << 3), MM_H32_STRIDE);
+                simdgroup_multiply_accumulate(acc0[f], wt, xt0[kk], acc0[f]);
+                simdgroup_multiply_accumulate(acc1[f], wt, xt1[kk], acc1[f]);
+            }
+            b ^= 1u;
+        }
+    }
+
+    // Reduce batch 0..7
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint f = 0; f < TILES; f++) simdgroup_store(acc0[f], smem.out[sg][f], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < 256u; e += 128u) {
+        const uint f = e >> 6;
+        const uint idx = e & 63u;
+        const uint lo = idx >> 3;
+        const uint r = idx & 7u;
+        const uint oi = o0 + (f << 3) + lo;
+        if (oi < p.n_out) {
+            y[ulong(r) * p.n_out + oi] = smem.out[0][f][idx] + smem.out[1][f][idx]
+                                       + smem.out[2][f][idx] + smem.out[3][f][idx];
+        }
+    }
+
+    // Reduce batch 8..15 reusing the exact same 4 KB out buffer
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint f = 0; f < TILES; f++) simdgroup_store(acc1[f], smem.out[sg][f], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < 256u; e += 128u) {
+        const uint f = e >> 6;
+        const uint idx = e & 63u;
+        const uint lo = idx >> 3;
+        const uint r = (idx & 7u) + 8u;
+        const uint oi = o0 + (f << 3) + lo;
+        if (oi < p.n_out) {
+            y[ulong(r) * p.n_out + oi] = smem.out[0][f][idx] + smem.out[1][f][idx]
+                                       + smem.out[2][f][idx] + smem.out[3][f][idx];
         }
     }
 }
 
 #define MM_DEC(NAME, Q)                                                                         \
+    template [[host_name("mul_mm_dec_" NAME "_r16h")]] kernel void mul_mm_dec_r16h<Q>(          \
+        const device uchar *, const device float *, device float *, constant MmParams &,        \
+        uint, uint, uint, uint);                                                                \
     template [[host_name("mul_mm_dec_" NAME "_r16")]] kernel void mul_mm_dec_r16<Q>(            \
         const device uchar *, const device float *, device float *, constant MmParams &,        \
         uint, uint, uint, uint);                                                                \

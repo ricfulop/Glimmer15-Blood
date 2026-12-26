@@ -57,6 +57,8 @@ pub struct DFlashPipes {
     pub rope_neox_q: Pipe
     pub attn_swa: Pipe
     pub topk16: Pipe
+    pub topk16_part: Pipe
+    pub topk16_merge: Pipe
     pub selector_score: Pipe
 }
 
@@ -69,12 +71,14 @@ pub fn DFlashPipes.open(g: Gpu, s: Shape) -> DFlashPipes needs { GpuSys } fails 
         rope_neox_q: g.pipeline("dflash_rope_neox_q", c)?,
         attn_swa: g.pipeline("dflash_attn_swa", c)?,
         topk16: g.pipeline("dflash_topk16", c)?,
+        topk16_part: g.pipeline("dflash_topk16_part", c)?,
+        topk16_merge: g.pipeline("dflash_topk16_merge", c)?,
         selector_score: g.pipeline("dflash_selector_score", c)?,
     }
 }
 
 pub fn DFlashPipes.release(p: DFlashPipes) needs { GpuSys } {
-    for pp in [p.tap_copy, p.grouped_conv, p.rope_neox_kv_store, p.rope_neox_q, p.attn_swa, p.topk16, p.selector_score] {
+    for pp in [p.tap_copy, p.grouped_conv, p.rope_neox_kv_store, p.rope_neox_q, p.attn_swa, p.topk16, p.topk16_part, p.topk16_merge, p.selector_score] {
         pp.release()
     }
 }
@@ -142,6 +146,10 @@ pub struct DFlash {
     priv draft_logits: Buf
     priv top_vals: Buf
     priv top_ids: Buf
+    pub topk_part_vals: Buf
+    pub topk_part_ids: Buf
+    pub topk_n_parts: u32
+    pub topk_chunk: u32
     priv hidden_proj: Buf
     priv scores: Buf
     priv tok_buf: Buf
@@ -279,7 +287,7 @@ pub fn DFlash.open(g: Gpu, path: str, target_cfg: Config, n_draft_req: u32) -> D
     let ops = OpsPipes.open(g, s16)?
     let mm1 = MatmulPipes.open(g, s1)?
     let mm8 = MatmulPipes.open(g, s8)?
-    let mm16 = MatmulPipes.open(g, s16)?
+    let mm16 = MatmulPipes.open_r16h(g, s16)?
     let mm_pre = MatmulPrePipes.open(g, s16)?
     let inv_freq = df_inv_freq(g, head_dim, rope_base)?
 
@@ -322,6 +330,11 @@ pub fn DFlash.open(g: Gpu, path: str, target_cfg: Config, n_draft_req: u32) -> D
     let draft_logits = g.buffer(t * nv * 4)?
     let top_vals = g.buffer(t * k_top * 4)?
     let top_ids = g.buffer(t * k_top * 4)?
+    let topk_chunk: u32 = 1600
+    let topk_n_parts: u32 = ((nv + topk_chunk.to_u64() - 1) / topk_chunk.to_u64()).to_u32()
+    let topk_part_bytes = t * topk_n_parts.to_u64() * k_top * 4
+    let topk_part_vals = g.buffer(if topk_part_bytes < 64 { 64 } else { topk_part_bytes })?
+    let topk_part_ids = g.buffer(if topk_part_bytes < 64 { 64 } else { topk_part_bytes })?
     let hidden_proj = g.buffer(t * rank * 4)?
     let scores = g.buffer(t * k_top * k_top * 4)?
     let tok_buf = g.buffer(t * 4)?
@@ -330,7 +343,7 @@ pub fn DFlash.open(g: Gpu, path: str, target_cfg: Config, n_draft_req: u32) -> D
         w, inv_freq, tap_buf, verify_logits, verify_argmax,
         k_ring, v_ring, ctx, k_ctx_tmp, v_ctx_tmp,
         x, xn, h_conv, delta, q, k_blk, v_blk, att, o, o_conv,
-        gate, up, act, draft_logits, top_vals, top_ids, hidden_proj, scores, tok_buf,
+        gate, up, act, draft_logits, top_vals, top_ids, topk_part_vals, topk_part_ids, hidden_proj, scores, tok_buf,
     ])?
 
     let cfg = DFlashConfig {
@@ -404,6 +417,10 @@ pub fn DFlash.open(g: Gpu, path: str, target_cfg: Config, n_draft_req: u32) -> D
         draft_logits: draft_logits,
         top_vals: top_vals,
         top_ids: top_ids,
+        topk_part_vals: topk_part_vals,
+        topk_part_ids: topk_part_ids,
+        topk_n_parts: topk_n_parts,
+        topk_chunk: topk_chunk,
         hidden_proj: hidden_proj,
         scores: scores,
         tok_buf: tok_buf,
@@ -419,7 +436,7 @@ pub fn DFlash.release(df: DFlash) needs { GpuSys } {
         df.w, df.inv_freq, df.tap_buf, df.verify_logits, df.verify_argmax,
         df.k_ring, df.v_ring, df.ctx, df.k_ctx_tmp, df.v_ctx_tmp,
         df.x, df.xn, df.h_conv, df.delta, df.q, df.k_blk, df.v_blk, df.att, df.o, df.o_conv,
-        df.gate, df.up, df.act, df.draft_logits, df.top_vals, df.top_ids, df.hidden_proj, df.scores, df.tok_buf,
+        df.gate, df.up, df.act, df.draft_logits, df.top_vals, df.top_ids, df.topk_part_vals, df.topk_part_ids, df.hidden_proj, df.scores, df.tok_buf,
     ] { b.release() }
 }
 
@@ -631,13 +648,15 @@ pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, tar
         e.barrier()?
     }
 
+    // Prime layer 0 pre-attention RMSNorm so every subsequent residual add fuses with the next RMSNorm!
+    df.ops.enc_rms_norm(e, at(df.x, 0), at(df.w, df.layers[0].attn_norm.off), at(df.xn, 0), t, c.dim, c.norm_eps)?
+    e.barrier()?
+
     for li in 0u64..df.layers.len() {
         let ly = df.layers[li]
         let ring_off = li * layer_ring_bytes
 
-        // Pre-attention RMSNorm + grouped causal conv (prepare, side=0)
-        df.ops.enc_rms_norm(e, at(df.x, 0), at(df.w, ly.attn_norm.off), at(df.xn, 0), t, c.dim, c.norm_eps)?
-        e.barrier()?
+        // Grouped causal conv (prepare, side=0) on pre-normed df.xn
         df.mm16.enc(e, df.w, ly.attn_conv_proj, at(df.xn, 0), at(df.delta, 0), t)?
         e.barrier()?
         enc_grouped_conv(df, e, df.xn, ly.attn_conv_base, df.delta, df.h_conv, 0)?
@@ -657,7 +676,7 @@ pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, tar
         enc_rope_neox_q(df, e, df.k_blk, c.kv_heads, pos0)?
         e.barrier()?
 
-        // Non-causal GQA cross-attention over SWA context ring + 16-token block
+        // Non-causal GQA cross-attention over SWA context ring + 16-token block (Flash-SplitK: 2 tokens/TG x 4 SGs)
         e.pipe(df.pipes.attn_swa)?
         e.buf(0, df.q, 0)?
         e.buf(1, df.k_ring, ring_off)?
@@ -666,20 +685,18 @@ pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, tar
         e.buf(4, df.v_blk, 0)?
         e.buf(5, df.att, 0)?
         e.params(6, [t, c.heads, c.kv_heads, c.head_dim, pos0, c.swa_window, scale.to_bits()])?
-        e.dispatch([t, c.heads, 1u32], [c.head_dim, 1u32, 1u32])?
+        e.dispatch([(t + 1) / 2, c.heads, 1u32], [128u32, 1u32, 1u32])?
         e.barrier()?
 
-        // Output projection + grouped causal conv (finish, side=1) + residual add
+        // Output projection + grouped causal conv (finish, side=1) + FUSED residual add + pre-FFN RMSNorm
         df.mm16.enc(e, df.w, ly.attn_output, at(df.att, 0), at(df.o, 0), t)?
         e.barrier()?
         enc_grouped_conv(df, e, df.o, ly.attn_conv_base, df.delta, df.o_conv, 1)?
         e.barrier()?
-        df.ops.enc_add(e, at(df.x, 0), at(df.o_conv, 0), at(df.x, 0), t * c.dim)?
+        df.ops.enc_add_rms_norm(e, at(df.x, 0), at(df.o_conv, 0), at(df.w, ly.ffn_norm.off), at(df.xn, 0), t, c.dim, c.norm_eps)?
         e.barrier()?
 
-        // Pre-FFN RMSNorm + grouped conv (prepare, side=0) + SwiGLU + finish (side=1) + residual add
-        df.ops.enc_rms_norm(e, at(df.x, 0), at(df.w, ly.ffn_norm.off), at(df.xn, 0), t, c.dim, c.norm_eps)?
-        e.barrier()?
+        // FFN grouped conv (prepare, side=0) + SwiGLU + finish (side=1) + FUSED residual add + next RMSNorm
         df.mm16.enc(e, df.w, ly.ffn_conv_proj, at(df.xn, 0), at(df.delta, 0), t)?
         e.barrier()?
         enc_grouped_conv(df, e, df.xn, ly.ffn_conv_base, df.delta, df.h_conv, 0)?
@@ -693,13 +710,10 @@ pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, tar
         e.barrier()?
         enc_grouped_conv(df, e, df.o, ly.ffn_conv_base, df.delta, df.o_conv, 1)?
         e.barrier()?
-        df.ops.enc_add(e, at(df.x, 0), at(df.o_conv, 0), at(df.x, 0), t * c.dim)?
+        let next_norm_off = if li + 1 < df.layers.len() { df.layers[li + 1].attn_norm.off } else { df.out_norm.off }
+        df.ops.enc_add_rms_norm(e, at(df.x, 0), at(df.o_conv, 0), at(df.w, next_norm_off), at(df.xn, 0), t, c.dim, c.norm_eps)?
         e.barrier()?
     }
-
-    // Final output RMSNorm
-    df.ops.enc_rms_norm(e, at(df.x, 0), at(df.w, df.out_norm.off), at(df.xn, 0), t, c.dim, c.norm_eps)?
-    e.barrier()?
 
     // Project rows 1 .. 1 + n_draft via shared target lm_head + selector_hidden using fast r8/r16 GEMM
     let row1_off = c.dim.to_u64() * 4
@@ -711,14 +725,34 @@ pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, tar
         e.barrier()?
     }
 
-    // Exact GPU top-16 per draft step
-    e.pipe(df.pipes.topk16)?
-    e.buf(0, df.draft_logits, 0)?
-    e.buf(1, df.top_vals, 0)?
-    e.buf(2, df.top_ids, 0)?
-    e.params(3, [n_draft, df.n_vocab, c.selector_top_k])?
-    e.dispatch([n_draft, 1u32, 1u32], [256u32, 1u32, 1u32])?
-    e.barrier()?
+    // Two-stage parallel exact GPU top-16 per draft step (~50x faster than 1-TG scan!)
+    let n_cand = df.topk_n_parts * c.selector_top_k
+    if n_cand <= 2560u32 {
+        e.pipe(df.pipes.topk16_part)?
+        e.buf(0, df.draft_logits, 0)?
+        e.buf(1, df.topk_part_vals, 0)?
+        e.buf(2, df.topk_part_ids, 0)?
+        e.params(3, [n_draft, df.n_vocab, c.selector_top_k, df.topk_n_parts, df.topk_chunk])?
+        e.dispatch([df.topk_n_parts, n_draft, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+
+        e.pipe(df.pipes.topk16_merge)?
+        e.buf(0, df.topk_part_vals, 0)?
+        e.buf(1, df.topk_part_ids, 0)?
+        e.buf(2, df.top_vals, 0)?
+        e.buf(3, df.top_ids, 0)?
+        e.params(4, [n_draft, n_cand, c.selector_top_k])?
+        e.dispatch([n_draft, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    } else {
+        e.pipe(df.pipes.topk16)?
+        e.buf(0, df.draft_logits, 0)?
+        e.buf(1, df.top_vals, 0)?
+        e.buf(2, df.top_ids, 0)?
+        e.params(3, [n_draft, df.n_vocab, c.selector_top_k])?
+        e.dispatch([n_draft, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+    }
 
     // CandidateSelector bilinear scoring: [n_draft, K, K]
     e.pipe(df.pipes.selector_score)?

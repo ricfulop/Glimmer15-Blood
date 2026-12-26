@@ -215,6 +215,78 @@ kernel void post_norm_add(device float *x [[buffer(0)]], device const float *res
     }
 }
 
+// Metal KDA Fusion: fused post-norm residual add + next-block RMSNorm in one dispatch!
+//   x[row] += rms_norm(res[row], post_eps) * w_post
+//   out[row] = rms_norm(x[row], norm_eps) * w_next
+// Eliminates 104 dispatches + 104 barriers + 104 hidden-state DRAM roundtrips per forward pass.
+kernel void post_norm_add_rms_norm(
+    device float *x [[buffer(0)]],
+    device const float *res [[buffer(1)]],
+    device const float *w_post [[buffer(2)]],
+    device const float *w_next [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    constant uint *p [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint t [[thread_position_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint n_embd = p[1];
+    const float post_eps = as_type<float>(p[2]);
+    const float norm_eps = as_type<float>(p[3]);
+    threadgroup float part[32];
+    const uint n4 = n_embd / 4;
+    device const float4 *rr = (device const float4 *)(res + ulong(row) * n_embd);
+    float4 reg[7];
+    float sum = 0.0f;
+    uint k = 0;
+    for (uint i = t; i < n4; i += nt, k++) {
+        float4 v = rr[i];
+        if (k < 7) reg[k] = v;
+        sum += dot(v, v);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) part[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float s = lane < (nt + 31) / 32 ? part[lane] : 0.0f;
+        s = simd_sum(s);
+        if (lane == 0) part[0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_r = rsqrt(part[0] / float(n_embd) + post_eps);
+    device const float4 *wp = (device const float4 *)w_post;
+    device float4 *xr = (device float4 *)(x + ulong(row) * n_embd);
+
+    float sum_x = 0.0f;
+    k = 0;
+    for (uint i = t; i < n4; i += nt, k++) {
+        float4 v = (k < 7) ? reg[k] : rr[i];
+        float4 nv = xr[i] + v * inv_r * wp[i];
+        xr[i] = nv;
+        if (k < 7) reg[k] = nv;
+        sum_x += dot(nv, nv);
+    }
+    sum_x = simd_sum(sum_x);
+    if (lane == 0) part[sg] = sum_x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float s = lane < (nt + 31) / 32 ? part[lane] : 0.0f;
+        s = simd_sum(s);
+        if (lane == 0) part[0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_x = rsqrt(part[0] / float(n_embd) + norm_eps);
+    device const float4 *wn = (device const float4 *)w_next;
+    device float4 *o = (device float4 *)(out + ulong(row) * n_embd);
+    k = 0;
+    for (uint i = t; i < n4; i += nt, k++) {
+        float4 nv = (k < 7) ? reg[k] : xr[i];
+        o[i] = nv * inv_x * wn[i];
+    }
+}
+
 // Fused residual add + RMS norm (kept for compatibility).
 kernel void add_rms_norm(device float *x [[buffer(0)]], device const float *res [[buffer(1)]],
                          device const float *w [[buffer(2)]], device float *out [[buffer(3)]],

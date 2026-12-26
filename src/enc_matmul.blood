@@ -46,6 +46,29 @@ pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails 
     }
 }
 
+/// Fast FP16-MMA -> FP32-accum r16h pipelines exclusively for DFlash-2 speculative drafting.
+pub fn MatmulPipes.open_r16h(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    MatmulPipes {
+        f32_p: g.pipeline("mul_mm_dec_f32_r16h", c)?,
+        f16_p: g.pipeline("mul_mm_dec_f16_r16h", c)?,
+        bf16: g.pipeline("mul_mm_dec_bf16_r16h", c)?,
+        q4_0: g.pipeline("mul_mm_dec_q4_0_r16h", c)?,
+        q4_1: g.pipeline("mul_mm_dec_q4_1_r16h", c)?,
+        q8_0: g.pipeline("mul_mm_dec_q8_0_r16h", c)?,
+        iq4_nl: g.pipeline("mul_mm_dec_iq4_nl_r16h", c)?,
+        q2_k: g.pipeline("mul_mm_dec_q2_K_r16h", c)?,
+        q3_k: g.pipeline("mul_mm_dec_q3_K_r16h", c)?,
+        q4_k: g.pipeline("mul_mm_dec_q4_K_r16h", c)?,
+        q5_k: g.pipeline("mul_mm_dec_q5_K_r16h", c)?,
+        q6_k: g.pipeline("mul_mm_dec_q6_K_r16h", c)?,
+        iq3_xxs: g.pipeline("mul_mm_dec_iq3_xxs_r16h", c)?,
+        iq3_s: g.pipeline("mul_mm_dec_iq3_s_r16h", c)?,
+        iq2_s: g.pipeline("mul_mm_dec_iq2_s_r16h", c)?,
+        rows: 16u32,
+    }
+}
+
 pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
     let pipe = match t.ggml_type {
         0 => p.f32_p
@@ -71,7 +94,7 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out} for block $block" }
     }
     let out_tile = if n_rows >= 8 { 32u32 } else { MM_OUT }
-    let threads = if n_rows == 1 { 128u32 } else { 256u32 }
+    let threads = if n_rows == 8 { 256u32 } else { 128u32 }
     let gx = (t.n_out + out_tile - 1) / out_tile
     e.pipe(pipe)?
     e.buf(0, w, t.off)?

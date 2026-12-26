@@ -393,13 +393,11 @@ priv fn Graph.mat(gr: Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32, pre: 
     if pre { gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? } else { gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? }
 }
 
-/// Muse Glimmer 1.5 FFN half of layer `li` for `n` rows:
-/// pre-FFN RMSNorm -> gate/up -> SwiGLU -> down -> post_ffw_norm (1e-8) + residual add.
-priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+/// Muse Glimmer 1.5 FFN half of layer `li` for `n` rows (expects `gr.xn` already pre-normed with `ly.ffn_norm`):
+/// gate/up -> SwiGLU -> down -> post_ffw_norm + residual add (+ optional fused next RMSNorm).
+priv fn Graph.enc_ffn_fused(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm: Option<u64>) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let ly = gr.layers[li]
-    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-    e.barrier()?
     gr.mat(e, ly.ffn_gate, gr.xn, gr.gate, n, pre)?
     gr.mat(e, ly.ffn_up, gr.xn, gr.up, n, pre)?
     e.barrier()?
@@ -407,7 +405,11 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool) needs { Gpu
     e.barrier()?
     gr.mat(e, ly.ffn_down, gr.act, gr.o, n, pre)?
     e.barrier()?
-    gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_ffw_norm.off), n, c.n_embd, c.post_norm_eps)?
+    if next_norm is .Some(n_off) {
+        gr.ops.enc_post_norm_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_ffw_norm.off), at(gr.w, n_off), at(gr.xn, 0), n, c.n_embd, c.post_norm_eps, c.norm_eps)?
+    } else {
+        gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_ffw_norm.off), n, c.n_embd, c.post_norm_eps)?
+    }
     e.barrier()?
 }
 
@@ -445,6 +447,10 @@ priv fn Graph.enc_prefill_ex(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to
         gr.ops.enc_rms_norm_noweight(e, at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
         e.barrier()?
     }
+    if from < to {
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
     for li in from..to {
         if tap is .Some(tb) {
             let lu = li.to_u32()
@@ -456,14 +462,11 @@ priv fn Graph.enc_prefill_ex(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to
                     e.buf(1, tb.buf, 0)?
                     e.params(2, [n, c.n_embd, tap_layers.len().to_u32(), slot.to_u32()])?
                     e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
-                    e.barrier()?
                 }
             }
         }
         let ly = gr.layers[li]
         let inv_f = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq_global }
-        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-        e.barrier()?
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
@@ -491,9 +494,10 @@ priv fn Graph.enc_prefill_ex(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to
         e.barrier()?
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
         e.barrier()?
-        gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), n, c.n_embd, c.post_norm_eps)?
+        gr.ops.enc_post_norm_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.post_norm_eps, c.norm_eps)?
         e.barrier()?
-        gr.enc_ffn(e, li, n, true)?
+        let next_n: Option<u64> = if li + 1 < to { .Some(gr.layers[li + 1].attn_norm.off) } else { .None }
+        gr.enc_ffn_fused(e, li, n, true, next_n)?
     }
 }
 
@@ -622,12 +626,11 @@ pub fn Graph.prefill_embds_tap(mut gr: Graph, embds: [f32], mut df: DFlash) need
     }
 }
 
-/// Muse Glimmer 1.5 FFN half of layer `li` for `n` rows using fast small-batch `df.mat` (r1/r8/r16).
-priv fn Graph.enc_ffn_fast(gr: Graph, e: Enc, df: DFlash, li: u64, n: u32) needs { GpuSys } fails { GpuError } {
+/// Muse Glimmer 1.5 FFN half of layer `li` for `n` rows using fast small-batch `df.mat`.
+/// Expects `gr.xn` already pre-normed with `ly.ffn_norm`, and fuses `post_ffw_norm` + `next_norm` into `gr.xn`!
+priv fn Graph.enc_ffn_fast(gr: Graph, e: Enc, df: DFlash, li: u64, n: u32, next_norm: u64) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let ly = gr.layers[li]
-    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-    e.barrier()?
     df.mat(e, gr.w, ly.ffn_gate, at(gr.xn, 0), at(gr.gate, 0), n)?
     df.mat(e, gr.w, ly.ffn_up, at(gr.xn, 0), at(gr.up, 0), n)?
     e.barrier()?
@@ -635,12 +638,13 @@ priv fn Graph.enc_ffn_fast(gr: Graph, e: Enc, df: DFlash, li: u64, n: u32) needs
     e.barrier()?
     df.mat(e, gr.w, ly.ffn_down, at(gr.act, 0), at(gr.o, 0), n)?
     e.barrier()?
-    gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_ffw_norm.off), n, c.n_embd, c.post_norm_eps)?
+    gr.ops.enc_post_norm_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_ffw_norm.off), at(gr.w, next_norm), at(gr.xn, 0), n, c.n_embd, c.post_norm_eps, c.norm_eps)?
     e.barrier()?
 }
 
 /// Fast causal verification forward pass for `n` (`1..=16`) tokens using `df.mat` (r1/r8/r16 decode GEMMs)
-/// instead of the 64x64 prefill GEMM, tapping hidden states BEFORE each layer in `df.target_layers`.
+/// and Metal KDA fused `post_norm_add_rms_norm`, leaving final output-normed hidden states in `gr.xn`
+/// ready for `lm_head`.
 priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let s = gr.shape
@@ -661,6 +665,8 @@ priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) 
     e.barrier()?
     gr.ops.enc_rms_norm_noweight(e, at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
     e.barrier()?
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[0].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
     for li in 0u64..gr.layers.len() {
         let lu = li.to_u32()
         for slot in 0u64..df.target_layers.len() {
@@ -671,13 +677,10 @@ priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) 
                 e.buf(1, df.tap_buf, 0)?
                 e.params(2, [n, c.n_embd, df.target_layers.len().to_u32(), slot.to_u32()])?
                 e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
-                e.barrier()?
             }
         }
         let ly = gr.layers[li]
         let inv_f = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq_global }
-        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-        e.barrier()?
         df.mat(e, gr.w, ly.attn_q, at(gr.xn, 0), at(gr.q, 0), n)?
         df.mat(e, gr.w, ly.attn_k, at(gr.xn, 0), at(gr.k, 0), n)?
         df.mat(e, gr.w, ly.attn_v, at(gr.xn, 0), at(gr.v, 0), n)?
@@ -705,9 +708,10 @@ priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) 
         e.barrier()?
         df.mat(e, gr.w, ly.attn_output, at(gr.att, 0), at(gr.o, 0), n)?
         e.barrier()?
-        gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), n, c.n_embd, c.post_norm_eps)?
+        gr.ops.enc_post_norm_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.post_norm_eps, c.norm_eps)?
         e.barrier()?
-        gr.enc_ffn_fast(e, df, li, n)?
+        let next_norm = if li + 1 < gr.layers.len() { gr.layers[li + 1].attn_norm.off } else { gr.output_norm.off }
+        gr.enc_ffn_fast(e, df, li, n, next_norm)?
     }
 }
 
@@ -728,8 +732,7 @@ pub fn Graph.verify_block(mut gr: Graph, tokens: [u32], df: DFlash, need_logits:
     gr.put_prefill(tokens, pos0)?
     let e = gr.g.begin()?
     gr.enc_verify_fast(e, df, n, pos0)?
-    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-    e.barrier()?
+    // gr.xn already holds output_norm(gr.x) fused into the final layer's post_ffw_norm!
     df.mat(e, gr.w, gr.output, at(gr.xn, 0), at(df.verify_logits, 0), n)?
     e.barrier()?
     gr.ops.enc_scale_softcap(e, at(df.verify_logits, 0), n * c.n_vocab, c.logit_scale, c.logit_softcap)?
@@ -854,11 +857,13 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         gr.ops.enc_rms_norm_noweight(e, at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
         e.barrier()?
     }
+    if from < to {
+        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
     for li in from..to {
         let ly = gr.layers[li]
         let inv_f = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq_global }
-        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, ly.attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-        e.barrier()?
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, false)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, false)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, false)?
@@ -898,13 +903,22 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         e.barrier()?
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, false)?
         e.barrier()?
-        gr.ops.enc_post_norm_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), n, c.n_embd, c.post_norm_eps)?
+        gr.ops.enc_post_norm_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.post_norm_eps, c.norm_eps)?
         e.barrier()?
-        gr.enc_ffn(e, li, n, false)?
+        let next_n: Option<u64> = if li + 1 < to {
+            .Some(gr.layers[li + 1].attn_norm.off)
+        } else if head {
+            .Some(gr.output_norm.off)
+        } else {
+            .None
+        }
+        gr.enc_ffn_fused(e, li, n, false, next_n)?
     }
     if head {
-        gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
-        e.barrier()?
+        if from >= to {
+            gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+            e.barrier()?
+        }
         gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
         e.barrier()?
         gr.ops.enc_scale_softcap(e, at(gr.logits, 0), n * c.n_vocab, c.logit_scale, c.logit_softcap)?

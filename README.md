@@ -6,7 +6,8 @@
 - **`1.64x` faster streaming decode:** **`50.6 tok/s`** pure decode (`48.1 tok/s` end-to-end) vs. stock `muse-inference`'s `30.9 tok/s` (`27.7–29.4 tok/s` e2e) — with **`128/128` bit-exact** greedy speculative parity.
 - **`62x` faster cold server boot:** **`0.34 s`** (`0.94 s` cold filesystem cache) vs. stock's `21.1 s` via zero-copy `newBufferWithBytesNoCopy` unified-memory GGUF mapping.
 - **`-4.8 GB` (`-24%`) lower memory & runs on 16 GB Macs:** **`11.88 GiB`** steady-state on **16 GB Macs** (where stock `muse-inference` OOMs) and **`14.13 GiB`** full server on **32 GB / 64 GB / 128 GB Macs** (vs. stock's `19.94 GB` RSS) — with **full 50-layer ViT-G/14 vision (`0 B` persistent decode VRAM)**, **SHA-256 `VisionCache` (`0.000 ms` repeat turns)**, **256K lazily paged Global INT4 KV (`114.5 MiB` idle at boot)**, **8-slot disk prefix LRU (`0 B` extra VRAM)**, **8-client continuous batching**, and a **native Blood RLM agent**.
-- **Zero Python / PyTorch / ExecuTorch runtime dependencies:** Single `1.45 MB` macOS `arm64` binary ([`bin/blood_cpp`](bin/blood_cpp)) compiled from `12,938` lines (`9,377` Blood + `3,252` Metal + `309` Obj-C FFI).
+- **Zero Python / PyTorch / ExecuTorch runtime dependencies:** Single `1.4 MB` macOS `arm64` binary ([`bin/blood_cpp`](bin/blood_cpp)) compiled from `13,838` lines (`9,775` Blood + `3,754` Metal + `309` Obj-C FFI).
+- **Metal KDA Kernel Optimizations (arXiv:2612.38337):** Native Blood GPU contract runner (`./bin/blood_cpp kda-bench`), **`34x–60x`** faster 2-stage parallel exact `dflash_topk16`, **`~3.1x`** faster Flash-SplitK `dflash_attn_swa`, **`2.24x–2.74x`** faster FP16-MMA `mul_mm_dec_r16h` DFlash-2 drafter GEMMs, and fused `post_norm_add_rms_norm` (-104 dispatches/pass) — delivering **`1.82x–2.01x` faster DFlash-2 proposals** and **`+13.6%` to `+24.4%` higher end-to-end DFlash-2 decode throughput** in paired A-B-B-A benchmarks with **`128/128` exact parity** and **`38/38` unit tests**.
 
 ---
 
@@ -110,7 +111,7 @@ python3 ~/models/glimmer15-blood/scripts/verify_live.py http://127.0.0.1:8000
 
 ## All 10 Ported Blood + Metal Components & Their Benefits
 
-Every subsystem of `muse-inference` was re-engineered in Blood (`9,377` lines across 27 `.blood` files), Metal (`3,252` lines across 9 `.metal` shaders), and Objective-C FFI (`309` lines). See [`REPORT.md`](REPORT.md) for the complete architectural and benchmark report.
+Every subsystem of `muse-inference` was re-engineered in Blood (`9,775` lines across 28 `.blood` files), Metal (`3,754` lines across 9 `.metal` shaders), and Objective-C FFI (`309` lines), then tuned with a native Metal KDA judge ([`src/kda_bench.blood`](src/kda_bench.blood), [`docs/metal-kda-skill.md`](docs/metal-kda-skill.md)). See [`REPORT.md`](REPORT.md) for the complete architectural, KDA kernel, and benchmark report.
 
 | # | Component Ported to Blood + Metal | Core Engineering Change | Concrete Benefit on 16 GB & 32 GB Macs |
 |---|---|---|---|
@@ -132,10 +133,12 @@ Every subsystem of `muse-inference` was re-engineered in Blood (`9,377` lines ac
 Requires the Blood `0.0.22+` compiler and Xcode Command Line Tools on Apple Silicon:
 
 ```bash
-blood check
-blood test
-blood build bcpp.main --release -o bin/blood_cpp
+BLOOD_TOOLCHAIN=0.0.22 blood check
+BLOOD_TOOLCHAIN=0.0.22 blood test
+BLOOD_TOOLCHAIN=0.0.22 blood build bcpp.main --release -o bin/blood_cpp
 ./bin/blood_cpp selfcheck
+./bin/blood_cpp kda-bench ~/models/glimmer15-blood/gguf/Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf \
+  --dflash ~/models/glimmer15-blood/gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
 ## Connecting OpenAI-Compatible Clients

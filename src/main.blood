@@ -15,10 +15,12 @@ priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
         let s = Shape { rows: r, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
         let _mm = MatmulPipes.open(g, s)?
     }
+    let s16 = Shape { rows: 16, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
+    let _mm16h = MatmulPipes.open_r16h(g, s16)?
     let s1 = Shape { rows: 1, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
     let mp = MatmulPrePipes.open(g, s1)?
     mp.release()
-    std.sys.Stdio.eprintln("shaders ok (15 quant types x r1/r8/r16/prefill), max buffer ${g.info(0)}, page size ${g.info(5)}")
+    std.sys.Stdio.eprintln("shaders ok (15 quant types x r1/r8/r16/r16h/prefill), max buffer ${g.info(0)}, page size ${g.info(5)}")
 }
 
 priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
@@ -491,7 +493,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty,
                 "agents" => return agents_cmd(args)?
                 "serve" => serve_cmd(args)?
                 "rlm" => rlm_cmd(args)?
-                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL | tokenize MODEL FILE | debug-logits MODEL IDS_JSON | vision MMPROJ IMAGE | generate MODEL --file PROMPT -n N | agents MODEL --prefix FILE --suffixes FILE -n N | serve MODEL [--mmproj PATH] [--dflash PATH] [--max-batch 8] [--port 8000] | rlm MODEL --prompt FILE [--branches 1..8]" }
+                "kda-bench" => kda_bench_cmd(args)?
+                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL | tokenize MODEL FILE | debug-logits MODEL IDS_JSON | vision MMPROJ IMAGE | generate MODEL --file PROMPT -n N | agents MODEL --prefix FILE --suffixes FILE -n N | serve MODEL [--mmproj PATH] [--dflash PATH] [--max-batch 8] [--port 8000] | rlm MODEL --prompt FILE [--branches 1..8] | kda-bench MODEL [--dflash PATH]" }
             }
             0u8
         } catch {

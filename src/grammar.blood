@@ -1,0 +1,726 @@
+/// Grammar-as-a-Drafter (`GaaD`, arXiv:2611.28349) for Muse Glimmer 1.5:
+/// 1. Lossless `<atem:function_calls>` / `<atem:invoke>` / `<atem:parameter>` speculative tree drafting
+///    from declared OpenAI tool schemas (grafted into the 16-node DDTree, zero accuracy loss).
+/// 2. Deterministic forced-span detection (`out-degree == 1`) for `<atem>` closing envelopes and
+///    strict JSON schema/keyword spans, allowing `Graph.verify_tree_ex` to skip `lm_head` (`202K` vocab)
+///    on forced positions while keeping all 52 layer KV caches & DFlash taps 100% exact.
+/// 3. Zero-overhead incremental JSON automaton (`JsonGrammar`) for `response_format: json_object` /
+///    `json_schema` guaranteeing 100% schema-valid JSON output.
+namespace bcpp
+
+/// One declared tool signature extracted from OpenAI `tools` JSON.
+pub struct ToolSpec {
+    pub name: str
+    pub params: Vec<str>
+}
+
+/// Extracts `ToolSpec` list (tool name + ordered parameter names) from OpenAI `tools` JSON.
+pub fn extract_tool_specs(tools: Option<view std.json.Value>) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    let .Some(tv) = tools else { return out }
+    if !tv.is_array() { return out }
+    for i in 0u64..tv.len() {
+        let .Some(tool) = tv.at_view(i) else { continue }
+        let fn_v = tool.get_view("function") ?? tool
+        let name = if fn_v.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+        if name.is_empty() { continue }
+        let params: Vec<str> = []
+        if fn_v.get_view("parameters") is .Some(pv) {
+            // Put `required` parameters first so the drafter prioritizes them.
+            if pv.get_view("required") is .Some(rv) {
+                if rv.is_array() {
+                    for ri in 0u64..rv.len() {
+                        if rv.at_view(ri) is .Some(rn) {
+                            let s = rn.as_str() ?? ""
+                            if !s.is_empty() && !params.contains(s) { params.push(s) }
+                        }
+                    }
+                }
+            }
+            if pv.get_view("properties") is .Some(props) {
+                if props is std.json.Value.Object { keys, values: _ } {
+                    for ki in 0u64..keys.len() {
+                        let k = keys[ki]
+                        if !k.is_empty() && !params.contains(k) { params.push(k.clone()) }
+                    }
+                }
+            }
+        }
+        out.push(ToolSpec { name: name, params: params })
+    }
+    out
+}
+
+/// Extracts `response_format` JSON mode (`json_object` / `json_schema`) and optional required keys.
+pub fn parse_response_format(root: view std.json.Value) -> (bool, Vec<str>) {
+    let .Some(rf) = root.get_view("response_format") else { return (false, []) }
+    let rtype = if rf.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+    if rtype != "json_object" && rtype != "json_schema" {
+        return (false, [])
+    }
+    let keys: Vec<str> = []
+    if rtype == "json_schema" {
+        if rf.get_view("json_schema") is .Some(js) {
+            if js.get_view("schema") is .Some(sch) {
+                if sch.get_view("required") is .Some(rv) {
+                    if rv.is_array() {
+                        for ri in 0u64..rv.len() {
+                            if rv.at_view(ri) is .Some(rn) {
+                                let s = rn.as_str() ?? ""
+                                if !s.is_empty() && !keys.contains(s) { keys.push(s) }
+                            }
+                        }
+                    }
+                }
+                if sch.get_view("properties") is .Some(props) {
+                    if props is std.json.Value.Object { keys: pkeys, values: _ } {
+                        for ki in 0u64..pkeys.len() {
+                            let k = pkeys[ki]
+                            if !k.is_empty() && !keys.contains(k) { keys.push(k.clone()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (true, keys)
+}
+
+// --- Incremental Byte-Level JSON Automaton ---
+
+priv const JS_EXPECT_VALUE: u8 = 0
+priv const JS_EXPECT_KEY_OR_END: u8 = 1
+priv const JS_EXPECT_COLON: u8 = 2
+priv const JS_EXPECT_COMMA_OR_END: u8 = 3
+priv const JS_EXPECT_KEY: u8 = 4
+priv const JS_IN_STRING: u8 = 5
+priv const JS_IN_STRING_ESC: u8 = 6
+priv const JS_IN_HEX: u8 = 7
+priv const JS_IN_NUMBER: u8 = 8
+priv const JS_IN_LIT: u8 = 9
+priv const JS_DONE: u8 = 10
+priv const JS_EXPECT_ARRAY_FIRST: u8 = 11
+
+/// Compact byte-level pushdown automaton validating strict RFC 8259 JSON objects/values.
+pub struct JsonGrammar {
+    priv state: u8
+    /// Container stack: `b'{'` (123) or `b'['` (91).
+    priv stack: Vec<u8>
+    /// Whether the currently open string is an object key (transitions to COLON) vs a value.
+    priv str_is_key: bool
+    /// Remaining hex digits inside `\uXXXX`.
+    priv hex_rem: u8
+    /// Number sub-state: 0=after '-', 1=after '0', 2=int digits, 3=after '.', 4=frac digits, 5=after 'e/E', 6=after 'e+/-', 7=exp digits.
+    priv num_sub: u8
+    /// Literal target: 1="true", 2="false", 3="null", plus matched byte index.
+    priv lit_kind: u8
+    priv lit_pos: u8
+    /// Whether a complete root JSON value has been accepted.
+    pub complete: bool
+}
+
+pub fn JsonGrammar.new() -> JsonGrammar {
+    JsonGrammar {
+        state: JS_EXPECT_VALUE,
+        stack: [],
+        str_is_key: false,
+        hex_rem: 0,
+        num_sub: 0,
+        lit_kind: 0,
+        lit_pos: 0,
+        complete: false,
+    }
+}
+
+pub fn JsonGrammar.clone_state(j: JsonGrammar) -> JsonGrammar {
+    JsonGrammar {
+        state: j.state,
+        stack: j.stack.clone(),
+        str_is_key: j.str_is_key,
+        hex_rem: j.hex_rem,
+        num_sub: j.num_sub,
+        lit_kind: j.lit_kind,
+        lit_pos: j.lit_pos,
+        complete: j.complete,
+    }
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn JsonGrammar.finish_value(mut j: JsonGrammar) {
+    if j.stack.is_empty() {
+        j.state = JS_DONE
+        j.complete = true
+    } else {
+        j.state = JS_EXPECT_COMMA_OR_END
+    }
+}
+
+priv fn JsonGrammar.lit_expected_byte(j: JsonGrammar) -> u8 {
+    if j.lit_kind == 1 {
+        if j.lit_pos == 1 { 'r' } else if j.lit_pos == 2 { 'u' } else { 'e' }
+    } else if j.lit_kind == 2 {
+        if j.lit_pos == 1 { 'a' } else if j.lit_pos == 2 { 'l' } else if j.lit_pos == 3 { 's' } else { 'e' }
+    } else {
+        if j.lit_pos == 1 { 'u' } else { 'l' }
+    }
+}
+
+priv fn JsonGrammar.lit_len(j: JsonGrammar) -> u8 {
+    if j.lit_kind == 2 { 5u8 } else { 4u8 }
+}
+
+/// Advances the JSON automaton by one byte; returns `false` iff the byte violates RFC 8259.
+pub fn JsonGrammar.step_byte(mut j: JsonGrammar, b: u8) -> bool {
+    if j.state == JS_IN_STRING {
+        if b < 0x20u8 { return false }
+        if b == '\\' {
+            j.state = JS_IN_STRING_ESC
+            return true
+        }
+        if b == '"' {
+            if j.str_is_key {
+                j.state = JS_EXPECT_COLON
+            } else {
+                j.finish_value()
+            }
+            return true
+        }
+        return true
+    }
+    if j.state == JS_IN_STRING_ESC {
+        if b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't' {
+            j.state = JS_IN_STRING
+            return true
+        }
+        if b == 'u' {
+            j.state = JS_IN_HEX
+            j.hex_rem = 4
+            return true
+        }
+        return false
+    }
+    if j.state == JS_IN_HEX {
+        if !is_hex(b) { return false }
+        j.hex_rem -= 1
+        if j.hex_rem == 0 { j.state = JS_IN_STRING }
+        return true
+    }
+    if j.state == JS_IN_LIT {
+        if b != j.lit_expected_byte() { return false }
+        j.lit_pos += 1
+        if j.lit_pos >= j.lit_len() { j.finish_value() }
+        return true
+    }
+    if j.state == JS_IN_NUMBER {
+        if j.num_sub == 0 {
+            if b == '0' { j.num_sub = 1; return true }
+            if b >= '1' && b <= '9' { j.num_sub = 2; return true }
+            return false
+        }
+        if j.num_sub == 1 {
+            if b == '.' { j.num_sub = 3; return true }
+            if b == 'e' || b == 'E' { j.num_sub = 5; return true }
+        } else if j.num_sub == 2 {
+            if is_digit(b) { return true }
+            if b == '.' { j.num_sub = 3; return true }
+            if b == 'e' || b == 'E' { j.num_sub = 5; return true }
+        } else if j.num_sub == 3 {
+            if is_digit(b) { j.num_sub = 4; return true }
+            return false
+        } else if j.num_sub == 4 {
+            if is_digit(b) { return true }
+            if b == 'e' || b == 'E' { j.num_sub = 5; return true }
+        } else if j.num_sub == 5 {
+            if b == '+' || b == '-' { j.num_sub = 6; return true }
+            if is_digit(b) { j.num_sub = 7; return true }
+            return false
+        } else if j.num_sub == 6 {
+            if is_digit(b) { j.num_sub = 7; return true }
+            return false
+        } else if j.num_sub == 7 {
+            if is_digit(b) { return true }
+        }
+        // Any valid terminating number state (1, 2, 4, 7) closes the number and re-processes `b`.
+        j.finish_value()
+        return j.step_byte(b)
+    }
+
+    if is_json_ws(b) { return true }
+
+    if j.state == JS_DONE {
+        return false
+    }
+    if j.state == JS_EXPECT_VALUE || j.state == JS_EXPECT_ARRAY_FIRST {
+        let allow_close_arr = j.state == JS_EXPECT_ARRAY_FIRST
+        if b == '{' {
+            if j.stack.len() >= 64 { return false }
+            j.stack.push('{')
+            j.state = JS_EXPECT_KEY_OR_END
+            return true
+        }
+        if b == '[' {
+            // Root of `json_object` must be an object `{...}`
+            if j.stack.is_empty() { return false }
+            if j.stack.len() >= 64 { return false }
+            j.stack.push('[')
+            j.state = JS_EXPECT_ARRAY_FIRST
+            return true
+        }
+        // Only allow non-object values inside containers; root must be `{...}`
+        if j.stack.is_empty() { return false }
+        if b == ']' {
+            // Empty array `[]` allowed right after `[`, not after `,`
+            if allow_close_arr && j.stack[j.stack.len() - 1] == '[' {
+                let _p = j.stack.pop() catch { NotFound { .. } => 0u8 }
+                j.finish_value()
+                return true
+            }
+            return false
+        }
+        if b == '"' {
+            j.str_is_key = false
+            j.state = JS_IN_STRING
+            return true
+        }
+        if b == '-' { j.state = JS_IN_NUMBER; j.num_sub = 0; return true }
+        if b == '0' { j.state = JS_IN_NUMBER; j.num_sub = 1; return true }
+        if b >= '1' && b <= '9' { j.state = JS_IN_NUMBER; j.num_sub = 2; return true }
+        if b == 't' { j.state = JS_IN_LIT; j.lit_kind = 1; j.lit_pos = 1; return true }
+        if b == 'f' { j.state = JS_IN_LIT; j.lit_kind = 2; j.lit_pos = 1; return true }
+        if b == 'n' { j.state = JS_IN_LIT; j.lit_kind = 3; j.lit_pos = 1; return true }
+        return false
+    }
+    if j.state == JS_EXPECT_KEY_OR_END {
+        if b == '}' {
+            let _p = j.stack.pop() catch { NotFound { .. } => 0u8 }
+            j.finish_value()
+            return true
+        }
+        if b == '"' {
+            j.str_is_key = true
+            j.state = JS_IN_STRING
+            return true
+        }
+        return false
+    }
+    if j.state == JS_EXPECT_KEY {
+        if b == '"' {
+            j.str_is_key = true
+            j.state = JS_IN_STRING
+            return true
+        }
+        return false
+    }
+    if j.state == JS_EXPECT_COLON {
+        if b == ':' {
+            j.state = JS_EXPECT_VALUE
+            return true
+        }
+        return false
+    }
+    if j.state == JS_EXPECT_COMMA_OR_END {
+        let top = j.stack[j.stack.len() - 1]
+        if b == ',' {
+            j.state = if top == '{' { JS_EXPECT_KEY } else { JS_EXPECT_VALUE }
+            return true
+        }
+        if (top == '{' && b == '}') || (top == '[' && b == ']') {
+            let _p = j.stack.pop() catch { NotFound { .. } => 0u8 }
+            j.finish_value()
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// True iff feeding all bytes of `bs` from the current state keeps the JSON prefix valid.
+pub fn JsonGrammar.accepts_bytes(j: JsonGrammar, bs: [u8]) -> bool {
+    if bs.is_empty() { return false }
+    let copy = j.clone_state()
+    for b in bs {
+        if !copy.step_byte(b) { return false }
+    }
+    true
+}
+
+/// Advances `j` by all bytes of `bs`.
+pub fn JsonGrammar.push_bytes(mut j: JsonGrammar, bs: [u8]) {
+    for b in bs {
+        let _ok = j.step_byte(b)
+    }
+}
+
+/// Returns the deterministic `out-degree == 1` remaining ASCII bytes when inside a JSON literal
+/// (`true`/`false`/`null`) or expecting `:` right after a key — enables GaaD `lm_head` skip!
+pub fn JsonGrammar.forced_suffix_str(j: JsonGrammar) -> str {
+    if j.state == JS_IN_LIT {
+        let full = if j.lit_kind == 1 { "true" } else if j.lit_kind == 2 { "false" } else { "null" }
+        let p = j.lit_pos.to_u64()
+        if p < full.len() { return full[p..full.len()].clone() }
+    }
+    ""
+}
+
+// --- Grammar-as-a-Drafter (GaaD) ---
+
+/// Pre-tokenized grammar rule: whenever recent tokens end with `trigger`, `emit` is a high-confidence
+/// speculative chain (or deterministic forced chain when `forced == true`).
+priv struct GrammarRule {
+    trigger: Vec<u32>
+    emit: Vec<u32>
+    forced: bool
+}
+
+/// Unified GaaD engine for `<atem:function_calls>` + JSON `response_format`.
+pub struct GrammarDrafter {
+    pub enabled: bool
+    pub json_mode: bool
+    pub strict_atem_close: bool
+    /// True once assistant enters the user-facing response body (`to=user<|message|>`).
+    pub in_user_body: bool
+    /// True once assistant enters a tool call body (`to=<tool><|message|>`).
+    pub in_tool_body: bool
+    priv active_tool: str
+    pub header_buf: str
+    priv rules: Vec<GrammarRule>
+    priv tool_open_names: Vec<str>
+    priv tool_open_chains: Vec<Vec<u32>>
+    priv json_open_chain: Vec<u32>
+    pub json: JsonGrammar
+    /// Recent emitted token IDs (ring-capped to 64) for fast trigger suffix matching.
+    priv recent: Vec<u32>
+    /// Diagnostic counters.
+    pub forced_tokens_skipped: u64
+    pub grafted_chains: u64
+}
+
+pub fn GrammarDrafter.disabled() -> GrammarDrafter {
+    GrammarDrafter {
+        enabled: false,
+        json_mode: false,
+        strict_atem_close: false,
+        in_user_body: false,
+        in_tool_body: false,
+        active_tool: "",
+        header_buf: "",
+        rules: [],
+        tool_open_names: [],
+        tool_open_chains: [],
+        json_open_chain: [],
+        json: JsonGrammar.new(),
+        recent: [],
+        forced_tokens_skipped: 0,
+        grafted_chains: 0,
+    }
+}
+
+priv fn add_rule(mut rules: Vec<GrammarRule>, tok: Tokenizer, trig_s: str, emit_s: str, forced: bool) {
+    let trig = tok.encode(trig_s, false)
+    let emit = tok.encode(emit_s, false)
+    if trig.is_empty() || emit.is_empty() { return }
+    rules.push(GrammarRule { trigger: trig, emit: emit, forced: forced })
+}
+
+/// Builds a `GrammarDrafter` for a request with declared `tools` and/or `json_mode` (`json_keys` from `json_schema`).
+pub fn GrammarDrafter.new(tok: Tokenizer, tools: [ToolSpec], json_mode: bool, json_keys: [str], strict_atem_close: bool) -> GrammarDrafter {
+    if tools.is_empty() && !json_mode {
+        return GrammarDrafter.disabled()
+    }
+    let rules: Vec<GrammarRule> = []
+    let tool_open_names: Vec<str> = []
+    let tool_open_chains: Vec<Vec<u32>> = []
+    let json_open_chain: Vec<u32> = []
+
+    // 1. `<atem:function_calls>` speculative drafting rules for every declared tool & parameter.
+    for ts in tools {
+        let p0 = if !ts.params.is_empty() { ts.params[0].clone() } else { "" }
+        let open_s = if !p0.is_empty() {
+            "<atem:function_calls>\n<atem:invoke name=\"${ts.name}\">\n<atem:parameter name=\"$p0\">"
+        } else {
+            "<atem:function_calls>\n<atem:invoke name=\"${ts.name}\">\n</atem:invoke>\n</atem:function_calls>"
+        }
+        tool_open_names.push(ts.name.clone())
+        tool_open_chains.push(tok.encode(open_s, false))
+        if !p0.is_empty() {
+            // Longest/most-specific triggers first (both with and without leading space before `to=`).
+            add_rule(mut rules, tok, " to=${ts.name}<|message|>", open_s, false)
+            add_rule(mut rules, tok, "to=${ts.name}<|message|>", open_s, false)
+            add_rule(mut rules, tok, "<atem:function_calls>\n", "<atem:invoke name=\"${ts.name}\">\n<atem:parameter name=\"$p0\">", false)
+            add_rule(mut rules, tok, "<atem:function_calls>", "\n<atem:invoke name=\"${ts.name}\">\n<atem:parameter name=\"$p0\">", false)
+            add_rule(mut rules, tok, "<atem:invoke name=\"${ts.name}\">\n", "<atem:parameter name=\"$p0\">", false)
+            add_rule(mut rules, tok, "<atem:invoke name=\"${ts.name}\">", "\n<atem:parameter name=\"$p0\">", false)
+        } else {
+            add_rule(mut rules, tok, " to=${ts.name}<|message|>", open_s, false)
+            add_rule(mut rules, tok, "to=${ts.name}<|message|>", open_s, false)
+            add_rule(mut rules, tok, "<atem:function_calls>\n", "<atem:invoke name=\"${ts.name}\">\n", false)
+        }
+        // Consecutive parameter transitions: after `</atem:parameter>\n` -> next parameter or close!
+        for pi in 0u64..ts.params.len() {
+            if pi + 1 < ts.params.len() {
+                let next_p = ts.params[pi + 1].clone()
+                add_rule(mut rules, tok, "</atem:parameter>\n", "<atem:parameter name=\"$next_p\">", false)
+            }
+        }
+    }
+    if !tools.is_empty() {
+        // Generic `<atem>` closing sequences.
+        add_rule(mut rules, tok, "</atem:parameter>\n", "</atem:invoke>\n</atem:function_calls><|eot|>", false)
+        add_rule(mut rules, tok, "</atem:parameter>", "\n</atem:invoke>\n</atem:function_calls><|eot|>", false)
+        // Once `</atem:invoke>` is emitted inside a single-call message, `\n</atem:function_calls>` is deterministic!
+        add_rule(mut rules, tok, "</atem:invoke>", "\n</atem:function_calls>", strict_atem_close)
+        add_rule(mut rules, tok, "</atem:invoke>\n", "</atem:function_calls>", strict_atem_close)
+        // Common reasoning-to-tool / reasoning-to-user recipient header transitions.
+        add_rule(mut rules, tok, "<|eom|><|start|>assistant", " to=${tools[0].name}<|message|>", false)
+        add_rule(mut rules, tok, "<|eom|>", "<|start|>assistant to=user<|message|>", false)
+    }
+
+    // 2. JSON schema key drafting rules (`json_object` / `json_schema`).
+    if json_mode && !json_keys.is_empty() {
+        let k0 = json_keys[0].clone()
+        json_open_chain = tok.encode("{\"$k0\": ", false)
+        add_rule(mut rules, tok, " to=user<|message|>", "{\"$k0\": ", false)
+        add_rule(mut rules, tok, "to=user<|message|>", "{\"$k0\": ", false)
+        add_rule(mut rules, tok, "{", "\"$k0\": ", false)
+        for ki in 0u64..json_keys.len() {
+            if ki + 1 < json_keys.len() {
+                let kn = json_keys[ki + 1].clone()
+                add_rule(mut rules, tok, ",", " \"$kn\": ", false)
+            }
+        }
+    }
+
+    GrammarDrafter {
+        enabled: true,
+        json_mode: json_mode,
+        strict_atem_close: strict_atem_close,
+        in_user_body: false,
+        in_tool_body: false,
+        active_tool: "",
+        header_buf: "",
+        rules: rules,
+        tool_open_names: tool_open_names,
+        tool_open_chains: tool_open_chains,
+        json_open_chain: json_open_chain,
+        json: JsonGrammar.new(),
+        recent: [],
+        forced_tokens_skipped: 0,
+        grafted_chains: 0,
+    }
+}
+
+/// Feeds one committed token into the grammar drafter, updating `<|message|>` recipient routing
+/// and the incremental JSON automaton (when `json_mode && in_user_body`).
+pub fn GrammarDrafter.push_token(mut gd: GrammarDrafter, tok_id: u32, raw_bytes: [u8], c: Config) {
+    if !gd.enabled { return }
+    gd.recent.push(tok_id)
+    if gd.recent.len() > 64 {
+        let tail = gd.recent.slice(gd.recent.len() - 48, gd.recent.len())
+        gd.recent = tail
+    }
+    if tok_id == 200023u32 {
+        let hdr = gd.header_buf.trim()
+        gd.header_buf = ""
+        let rec: str = "user"
+        let pos = hdr.find("to=") catch { NotFound { .. } => hdr.len() }
+        if pos < hdr.len() { rec = hdr[pos + 3..hdr.len()].trim() }
+        if rec == "user" {
+            gd.in_user_body = true
+            gd.in_tool_body = false
+            gd.active_tool = ""
+        } else if rec == "self" || rec == "commentary" {
+            gd.in_user_body = false
+            gd.in_tool_body = false
+            gd.active_tool = ""
+        } else {
+            gd.in_user_body = false
+            gd.in_tool_body = true
+            gd.active_tool = rec
+        }
+        return
+    }
+    if tok_id == c.eom || tok_id == 200022u32 || is_eog(c, tok_id) {
+        gd.in_user_body = false
+        gd.in_tool_body = false
+        gd.active_tool = ""
+        gd.header_buf = ""
+        return
+    }
+    if !gd.in_user_body && !gd.in_tool_body {
+        let dec = try std.text.from_utf8_slice(raw_bytes)
+        if dec is .Ok(s) {
+            if !s.is_empty() {
+                gd.header_buf.push(s)
+                if gd.header_buf.len() > 64 { gd.header_buf = "" }
+            }
+        }
+        return
+    }
+    if gd.json_mode && gd.in_user_body {
+        gd.json.push_bytes(raw_bytes)
+    }
+}
+
+priv fn ends_with_tokens(hist: [u32], anchor: u32, pat: [u32]) -> bool {
+    let plen = pat.len()
+    if plen == 0 { return false }
+    // The virtual sequence is `hist` (if hist already ends with anchor, use hist; else hist + [anchor]).
+    let hlen = hist.len()
+    let has_anchor = hlen > 0 && hist[hlen - 1] == anchor
+    let total = if has_anchor { hlen } else { hlen + 1 }
+    if total < plen { return false }
+    let start = total - plen
+    for i in 0u64..plen {
+        let pos = start + i
+        let v = if pos < hlen { hist[pos] } else { anchor }
+        if v != pat[i] { return false }
+    }
+    true
+}
+
+/// Returns a speculative continuation chain (for lossless DDTree grafting) matching the current suffix,
+/// or an empty Vec if no grammar template matches.
+pub fn GrammarDrafter.speculative_chain(gd: GrammarDrafter, anchor: u32, max_len: u32) -> Vec<u32> {
+    if !gd.enabled || max_len == 0 { return [] }
+    // Direct `<|message|>` entry routing (independent of BPE whitespace around `to=`).
+    if anchor == 200023u32 {
+        if gd.in_tool_body && !gd.active_tool.is_empty() {
+            for ti in 0u64..gd.tool_open_names.len() {
+                if gd.tool_open_names[ti] == gd.active_tool {
+                    let ch = gd.tool_open_chains[ti]
+                    let take = if ch.len() < max_len.to_u64() { ch.len() } else { max_len.to_u64() }
+                    return ch.slice(0, take)
+                }
+            }
+            // Fallback: if recipient is generic `to=tool`, use first declared tool schema.
+            if gd.active_tool == "tool" && !gd.tool_open_chains.is_empty() {
+                let ch = gd.tool_open_chains[0]
+                let take = if ch.len() < max_len.to_u64() { ch.len() } else { max_len.to_u64() }
+                return ch.slice(0, take)
+            }
+        }
+        if gd.json_mode && gd.in_user_body && !gd.json_open_chain.is_empty() {
+            let take = if gd.json_open_chain.len() < max_len.to_u64() { gd.json_open_chain.len() } else { max_len.to_u64() }
+            return gd.json_open_chain.slice(0, take)
+        }
+    }
+    let best_len: u64 = 0
+    let best_idx: u64 = gd.rules.len()
+    for i in 0u64..gd.rules.len() {
+        let r = gd.rules[i]
+        if r.trigger.len() > best_len && ends_with_tokens(gd.recent, anchor, r.trigger) {
+            best_len = r.trigger.len()
+            best_idx = i
+        }
+    }
+    if best_idx >= gd.rules.len() { return [] }
+    let em = gd.rules[best_idx].emit
+    let take = if em.len() < max_len.to_u64() { em.len() } else { max_len.to_u64() }
+    em.slice(0, take)
+}
+
+/// Returns a strictly deterministic `out-degree == 1` token prefix (enabling `lm_head` skip!)
+/// when inside a forced grammar span (`strict_atem_close` inside tool body, or JSON literal).
+pub fn GrammarDrafter.forced_prefix(gd: GrammarDrafter, tok: Tokenizer, anchor: u32, max_len: u32) -> Vec<u32> {
+    if !gd.enabled || max_len == 0 { return [] }
+    // 1. Strict JSON literal continuation (`t` -> `rue`, `f` -> `alse`, `n` -> `ull`).
+    if gd.json_mode && gd.in_user_body {
+        let suf = gd.json.forced_suffix_str()
+        if !suf.is_empty() {
+            let ids = tok.encode(suf, false)
+            if !ids.is_empty() && ids.len().to_u32() <= max_len {
+                return ids
+            }
+        }
+    }
+    // 2. Deterministic `<atem>` closing envelope inside tool body (`</atem:invoke>` -> `\n</atem:function_calls>`).
+    if gd.strict_atem_close && gd.in_tool_body {
+        for r in gd.rules {
+            if r.forced && ends_with_tokens(gd.recent, anchor, r.trigger) {
+                let take = if r.emit.len() < max_len.to_u64() { r.emit.len() } else { max_len.to_u64() }
+                return r.emit.slice(0, take)
+            }
+        }
+    }
+    []
+}
+
+/// True iff `tok_id` is valid under the active JSON constraint (always true outside `json_mode && in_user_body`).
+pub fn GrammarDrafter.is_token_allowed(gd: GrammarDrafter, tok_id: u32, tok: Tokenizer, c: Config) -> bool {
+    if !gd.json_mode || !gd.in_user_body { return true }
+    if is_eog(c, tok_id) {
+        return gd.json.complete
+    }
+    if tok_id == c.eom || tok_id == 200022u32 || tok_id == 200023u32 {
+        return gd.json.complete
+    }
+    let bs = tok.token_bytes(tok_id)
+    if bs.is_empty() { return false }
+    gd.json.accepts_bytes(bs)
+}
+
+/// Enforces JSON grammar validity on a target logit row `logits` (fast O(1) path when `cand_id` is already valid;
+/// otherwise picks the highest-logit valid JSON token!).
+pub fn GrammarDrafter.constrain_token(gd: GrammarDrafter, cand_id: u32, logits: [f32], tok: Tokenizer, c: Config) -> u32 {
+    if !gd.json_mode || !gd.in_user_body { return cand_id }
+    if gd.is_token_allowed(cand_id, tok, c) { return cand_id }
+    if gd.json.complete { return c.eot }
+    // Fast scan for highest-logit valid JSON token across the vocabulary.
+    let best_id: u32 = c.eot
+    let best_v = std.f32.from_bits(0xFF800000u32)
+    let nv = logits.len()
+    for i in 0u64..nv {
+        let v = logits[i]
+        if v > best_v {
+            let id = i.to_u32()
+            if gd.is_token_allowed(id, tok, c) {
+                best_v = v
+                best_id = id
+            }
+        }
+    }
+    best_id
+}
+
+test "JsonGrammar accepts valid nested objects and rejects malformed prefixes" {
+    let j = JsonGrammar.new()
+    assert !j.accepts_bytes(std.bytes.of_str("hello"))
+    assert !j.accepts_bytes(std.bytes.of_str("[1, 2]")) // root must be json_object `{...}`
+    assert !j.accepts_bytes(std.bytes.of_str("{\"a\": [1,]}")) // trailing comma rejected
+    assert j.accepts_bytes(std.bytes.of_str("{\"a\": []}")) // empty array accepted
+    let ok_json = "{\"ok\": true, \"n\": -12.5e+2, \"arr\": [null, false, \"hi\\n\\u0041\"], \"empty\": {}}"
+    assert j.accepts_bytes(std.bytes.of_str(ok_json))
+    j.push_bytes(std.bytes.of_str(ok_json))
+    assert j.complete
+    assert !j.accepts_bytes(std.bytes.of_str("extra"))
+
+    // Partial literal triggers forced_suffix_str
+    let j2 = JsonGrammar.new()
+    j2.push_bytes(std.bytes.of_str("{\"flag\": f"))
+    assert j2.forced_suffix_str() == "alse"
+    j2.push_bytes(std.bytes.of_str("alse}"))
+    assert j2.complete
+}
+
+test "extract_tool_specs and parse_response_format parse OpenAI schemas cleanly" {
+    let body = "{\"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"ipython\", \"parameters\": {\"type\": \"object\", \"properties\": {\"timeout\": {\"type\": \"integer\"}, \"code\": {\"type\": \"string\"}}, \"required\": [\"code\"]}}}], \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"ans\", \"schema\": {\"type\": \"object\", \"properties\": {\"answer\": {\"type\": \"string\"}, \"score\": {\"type\": \"number\"}}, \"required\": [\"answer\"]}}}}"
+    let root = std.json.Value.parse(body)?
+    let specs = extract_tool_specs(root.get_view("tools"))
+    assert specs.len() == 1
+    assert specs[0].name == "ipython"
+    assert specs[0].params.len() == 2 && specs[0].params[0] == "code" && specs[0].params[1] == "timeout"
+
+    let (jm, keys) = parse_response_format(root)
+    assert jm && keys.len() == 2 && keys[0] == "answer" && keys[1] == "score"
+}

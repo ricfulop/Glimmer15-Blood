@@ -17,8 +17,10 @@ pub struct OpsPipes {
     priv add_rms_norm: Pipe
     priv qk_rms_norm: Pipe
     priv rope_q: Pipe
+    priv rope_q_fwht: Pipe
     priv kv_store: Pipe
     priv kv_store_q4: Pipe
+    priv kv_store_q4_fwht: Pipe
     priv mul_sigmoid: Pipe
     priv swiglu: Pipe
     priv add: Pipe
@@ -43,8 +45,10 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         add_rms_norm: g.pipeline("add_rms_norm", c)?,
         qk_rms_norm: g.pipeline("qk_rms_norm", c)?,
         rope_q: g.pipeline("rope_q", c)?,
+        rope_q_fwht: g.pipeline("rope_q_fwht", c)?,
         kv_store: g.pipeline("kv_store", c)?,
         kv_store_q4: g.pipeline("kv_store_q4", c)?,
+        kv_store_q4_fwht: g.pipeline("kv_store_q4_fwht", c)?,
         mul_sigmoid: g.pipeline("mul_sigmoid", c)?,
         swiglu: g.pipeline("swiglu", c)?,
         add: g.pipeline("add", c)?,
@@ -148,6 +152,20 @@ pub fn OpsPipes.enc_rope_q(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, i
     e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
 }
 
+/// SAW-INT4 RoPE + 128-dim orthogonal FWHT for Global INT4 query heads (falls back to `rope_q` when `head_dim != 128`).
+pub fn OpsPipes.enc_rope_q_global(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, inv_freq: At, pos: At, n: u32) needs { GpuSys } fails { GpuError } {
+    if s.head_dim != 128u32 {
+        return p.enc_rope_q(e, s, q_in, q_out, inv_freq, pos, n)?
+    }
+    e.pipe(p.rope_q_fwht)?
+    e.buf(0, q_in.buf, q_in.off)?
+    e.buf(1, q_out.buf, q_out.off)?
+    e.buf(2, inv_freq.buf, inv_freq.off)?
+    e.buf(3, pos.buf, pos.off)?
+    e.params(4, [n, s.heads, s.head_dim, 0u32])?
+    e.dispatch([s.heads, n, 1u32], [32u32, 1u32, 1u32])?
+}
+
 /// FP16 KV store (for SWA ring buffers). `row_base` and `head_stride` are in `half` elements.
 pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
     let pairs = s.kv_heads * s.head_dim / 2
@@ -163,8 +181,22 @@ pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cach
     e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
 }
 
-/// Asymmetric INT4 (q4_gs32_zpf16) KV store for Global layers. `row_base` and `head_stride` are in BYTES.
+/// SAW-INT4 asymmetric INT4 (q4_gs32_zpf16) KV store for Global layers (uses 128-dim FWHT when `head_dim == 128`).
+/// `row_base` and `head_stride` are in BYTES.
 pub fn OpsPipes.enc_kv_store_q4(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride_bytes: u32) needs { GpuSys } fails { GpuError } {
+    if s.head_dim == 128u32 {
+        e.pipe(p.kv_store_q4_fwht)?
+        e.buf(0, k.buf, k.off)?
+        e.buf(1, v.buf, v.off)?
+        e.buf(2, k_cache.buf, k_cache.off)?
+        e.buf(3, v_cache.buf, v_cache.off)?
+        e.buf(4, inv_freq.buf, inv_freq.off)?
+        e.buf(5, pos.buf, pos.off)?
+        e.buf(6, row_base.buf, row_base.off)?
+        e.params(7, [n, s.kv_heads, s.head_dim, head_stride_bytes])?
+        e.dispatch([s.kv_heads, n, 1u32], [32u32, 1u32, 1u32])?
+        return
+    }
     let n_groups = s.kv_heads * (s.head_dim / 32)
     e.pipe(p.kv_store_q4)?
     e.buf(0, k.buf, k.off)?

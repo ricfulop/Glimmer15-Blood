@@ -385,6 +385,32 @@ static inline float2 rot_pair(float a, float b, float f, uint pos) {
     return float2(ac - bs, as + bc);
 }
 
+// SAW-INT4 (arXiv:2604.19157) register-only group-local orthogonal 32-point Fast Walsh-Hadamard Transform.
+// Lane `l` (0..31) holds (x[l], x[32+l], x[64+l], x[96+l]). Applying H_32 / sqrt(32) independently within
+// each 32-element q4_gs32_zpf16 quantization group (block-diagonal I_4 (x) H_32 / sqrt(32)):
+//   1. Is strictly orthogonal (U^T U = I_128), preserving Q.K inner products exactly,
+//   2. Uses 0 B SMEM and 0 barriers (pure SIMD32 butterfly),
+//   3. Flattens outlier channels within each 32-element group WITHOUT bleeding low-frequency RoPE band
+//      energy (dims 96..127) into high-frequency RoPE bands (dims 0..31) that already have their own FP16 scale!
+static inline void fwht_128_reg(thread float &v0, thread float &v1, thread float &v2, thread float &v3, uint lane) {
+    for (ushort stride = 1; stride < 32; stride <<= 1) {
+        bool neg = (lane & stride) != 0;
+        float p0 = simd_shuffle_xor(v0, stride);
+        float p1 = simd_shuffle_xor(v1, stride);
+        float p2 = simd_shuffle_xor(v2, stride);
+        float p3 = simd_shuffle_xor(v3, stride);
+        v0 = neg ? (p0 - v0) : (v0 + p0);
+        v1 = neg ? (p1 - v1) : (v1 + p1);
+        v2 = neg ? (p2 - v2) : (v2 + p2);
+        v3 = neg ? (p3 - v3) : (v3 + p3);
+    }
+    constexpr float INV_SQRT32 = 0.17677669529663689f;
+    v0 *= INV_SQRT32;
+    v1 *= INV_SQRT32;
+    v2 *= INV_SQRT32;
+    v3 *= INV_SQRT32;
+}
+
 // One thread per pair. Grid: x over heads * head_dim / 2, y over rows.
 kernel void rope_q(device const float *q_in [[buffer(0)]], device float *q_out [[buffer(1)]],
                    device const float *inv_freq [[buffer(2)]], device const uint *pos [[buffer(3)]],
@@ -396,6 +422,30 @@ kernel void rope_q(device const float *q_in [[buffer(0)]], device float *q_out [
     float2 r = rot_pair(q_in[at], q_in[at + 1], inv_freq[i], pos[gid.y]);
     q_out[at] = r.x;
     q_out[at + 1] = r.y;
+}
+
+// RoPE + register-only 128-dim FWHT for Global INT4 query heads (head_dim == 128).
+// Grid: (n_heads, n_rows, 1), threads: (32, 1, 1).
+kernel void rope_q_fwht(device const float *q_in [[buffer(0)]], device float *q_out [[buffer(1)]],
+                        device const float *inv_freq [[buffer(2)]], device const uint *pos [[buffer(3)]],
+                        constant RopeParams &p [[buffer(4)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = tg.x, row = tg.y;
+    const uint pt = pos[row];
+    const ulong base = (ulong(row) * p.n_heads + h) * 128ul;
+    const uint even = lane & ~1u;
+    const bool is_odd = (lane & 1u) != 0;
+    float qv[4];
+    for (uint grp = 0; grp < 4; grp++) {
+        uint d0 = grp * 32 + even;
+        float2 r = rot_pair(q_in[base + d0], q_in[base + d0 + 1], inv_freq[d0 / 2], pt);
+        qv[grp] = is_odd ? r.y : r.x;
+    }
+    fwht_128_reg(qv[0], qv[1], qv[2], qv[3], lane);
+    for (uint grp = 0; grp < 4; grp++) {
+        q_out[base + grp * 32 + lane] = qv[grp];
+    }
 }
 
 // FP16 KV store (used for SWA ring buffers and FP16 test mode).
@@ -416,7 +466,7 @@ kernel void kv_store(device const float *k [[buffer(0)]], device const float *v 
     v_cache[dst + 1] = half(v[src + 1]);
 }
 
-// Asymmetric INT4 (q4_gs32_zpf16) KV store for Global layers!
+// Asymmetric INT4 (q4_gs32_zpf16) KV store for Global layers (fallback for head_dim != 128).
 // Each group of 32 dims is packed into 20 bytes: half d (2B), half m (2B), uchar qs[16] (lo=0..15, hi=16..31).
 // Grid: (n_heads * (head_dim / 32), n_rows, 1), threads: (32, 1, 1).
 // `row_base[row]` is a BYTE offset (slot * (head_dim/32) * 20), `head_stride` is a BYTE stride per KV head.
@@ -468,6 +518,64 @@ kernel void kv_store_q4(device const float *k [[buffer(0)]], device const float 
             *(device half *)(vb + 2) = half(mn);
         }
         if (lane < 16) vb[4 + lane] = uchar(q | (qhi << 4));
+    }
+}
+
+// SAW-INT4 (arXiv:2604.19157) RoPE + 128-dim FWHT + q4_gs32_zpf16 KV store (head_dim == 128).
+// Grid: (n_heads, n_rows, 1), threads: (32, 1, 1) — 1 simdgroup handles all 4 groups in registers!
+kernel void kv_store_q4_fwht(device const float *k [[buffer(0)]], device const float *v [[buffer(1)]],
+                             device uchar *k_cache [[buffer(2)]], device uchar *v_cache [[buffer(3)]],
+                             device const float *inv_freq [[buffer(4)]], device const uint *pos [[buffer(5)]],
+                             device const uint *row_base [[buffer(6)]], constant RopeParams &p [[buffer(7)]],
+                             uint2 tg [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    const uint g = tg.x;
+    const uint row = tg.y;
+    const uint pt = pos[row];
+    const ulong src_base = (ulong(row) * p.n_heads + g) * 128ul;
+    const uint even = lane & ~1u;
+    const bool is_odd = (lane & 1u) != 0;
+    float kv[4];
+    for (uint grp = 0; grp < 4; grp++) {
+        uint d0 = grp * 32 + even;
+        float2 r = rot_pair(k[src_base + d0], k[src_base + d0 + 1], inv_freq[d0 / 2], pt);
+        kv[grp] = is_odd ? r.y : r.x;
+    }
+    fwht_128_reg(kv[0], kv[1], kv[2], kv[3], lane);
+
+    const ulong dst_head = ulong(row_base[row]) + ulong(g) * ulong(p.head_stride);
+    for (uint grp = 0; grp < 4; grp++) {
+        const ulong dst_byte = dst_head + ulong(grp) * 20ul;
+        const float kval = kv[grp];
+        {
+            float mn = simd_min(kval);
+            float mx = simd_max(kval);
+            float d = (mx > mn) ? (mx - mn) / 15.0f : 0.0f;
+            float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            uint q = uint(clamp(rint((kval - mn) * id), 0.0f, 15.0f));
+            uint qhi = simd_shuffle_down(q, 16);
+            device uchar *kb = k_cache + dst_byte;
+            if (lane == 0) {
+                *(device half *)(kb + 0) = half(d);
+                *(device half *)(kb + 2) = half(mn);
+            }
+            if (lane < 16) kb[4 + lane] = uchar(q | (qhi << 4));
+        }
+        const float vval = v[src_base + grp * 32 + lane];
+        {
+            float mn = simd_min(vval);
+            float mx = simd_max(vval);
+            float d = (mx > mn) ? (mx - mn) / 15.0f : 0.0f;
+            float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            uint q = uint(clamp(rint((vval - mn) * id), 0.0f, 15.0f));
+            uint qhi = simd_shuffle_down(q, 16);
+            device uchar *vb = v_cache + dst_byte;
+            if (lane == 0) {
+                *(device half *)(vb + 0) = half(d);
+                *(device half *)(vb + 2) = half(mn);
+            }
+            if (lane < 16) vb[4 + lane] = uchar(q | (qhi << 4));
+        }
     }
 }
 

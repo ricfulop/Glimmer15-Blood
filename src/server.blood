@@ -397,6 +397,9 @@ priv fn prefill_text_with_lru(mut gr: Graph, mut pc: PrefixCache, mut dfs: Vec<D
             gr.prefill(prefill_ids[reused.to_u64()..prefill_ids.len()])?
         }
     }
+    if use_df {
+        dfs[0].ngram.set_tokens(prefill_ids)
+    }
     pc.active_tokens = []
     for id in prefill_ids { pc.active_tokens.push(id) }
     if want_len >= 128 && want_len - reused >= 64 {
@@ -544,6 +547,9 @@ priv struct ParsedChat {
     cp: ChatPrompt
     has_images: bool
     all_ids: Vec<u32>
+    tool_specs: Vec<ToolSpec>
+    json_mode: bool
+    json_keys: Vec<str>
 }
 
 /// Reads an HTTP request on `fd`. Answers `/health`, `/v1/models`, 400/404 immediately and returns `.None`;
@@ -600,6 +606,8 @@ priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: Serve
     let sp = if temp <= 0.0f32 { SampleParams.greedy() } else { SampleParams { temperature: temp, top_p: top_p, top_k: top_k } }
 
     let cp = render_chat_prompt(messages, root.get_view("tools"), effort)
+    let tool_specs = extract_tool_specs(root.get_view("tools"))
+    let (json_mode, json_keys) = parse_response_format(root)
     let has_images = false
     for part in cp.parts {
         if part is PromptPart.ImageBase64 { .. } || part is PromptPart.ImageFile { .. } {
@@ -624,6 +632,9 @@ priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: Serve
         cp: cp,
         has_images: has_images,
         all_ids: all_ids,
+        tool_specs: tool_specs,
+        json_mode: json_mode,
+        json_keys: json_keys,
     })
 }
 
@@ -661,8 +672,9 @@ priv fn drain_nonblocking(listener: std.os.Fd, mut q_fds: Vec<std.os.Fd>, mut q_
 }
 
 /// Runs 2..=max_batch concurrent text-only chat completions simultaneously in one shared-prefix
-/// `r8`/`r16` continuous-batch Metal decode loop, streaming SSE chunks live to every client and
-/// closing each client's write side the instant its own sequence finishes!
+/// `r8`/`r16` continuous-batch Metal loop with `D-Cut` batched speculative verification (`arXiv:2607.14647`):
+/// packs `W = 2..4` tokens/client (burst suffix prefill + AdaSpark prompt n-gram & GaaD `<atem>`/JSON drafts)
+/// into `gr.rows` whenever `n_alive <= gr.rows / 2`, streaming SSE chunks live to every client!
 priv fn run_batched_chat(fds: [std.os.Fd], reqs: [ParsedChat], mut gr: Graph, mut pc: PrefixCache, mut dfs: Vec<DFlash>, tok: Tokenizer, cfg: ServeConfig, mut sm: Sampler) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Net } fails { GpuError } {
     let k = reqs.len()
     let c = gr.config
@@ -683,88 +695,253 @@ priv fn run_batched_chat(fds: [std.os.Fd], reqs: [ParsedChat], mut gr: Graph, mu
     let suffixes: Vec<Vec<u32>> = []
     let max_toks: Vec<u32> = []
     let parsers: Vec<AssistantParser> = []
+    let ngrams: Vec<PromptNgram> = []
+    let grammars: Vec<GrammarDrafter> = []
     let comp_toks: Vec<u64> = []
     let done: Vec<bool> = []
     let last_tok: Vec<u32> = []
-    let feed_tok: Vec<u32> = []
-    let feed_pos: Vec<u32> = []
-    let feed_tail: Vec<u32> = []
+    let tail_pos: Vec<u32> = []
+    let seeds: Vec<u64> = []
 
     for a in 0u64..k {
         let suf: Vec<u32> = seqs[a][shared_lcp.to_u64()..seqs[a].len()].to_vec()
         let sl = suf.len().to_u32()
         let avail = if gr.cap_t > sl { gr.cap_t - sl } else { 1u32 }
         let mt = if reqs[a].max_tokens.to_u32() > avail { avail } else { reqs[a].max_tokens.to_u32() }
+        let ng = PromptNgram.new()
+        ng.set_tokens(seqs[a])
+        let gd = GrammarDrafter.new(tok, reqs[a].tool_specs, reqs[a].json_mode, reqs[a].json_keys, false)
         suffixes.push(suf)
         max_toks.push(mt)
         parsers.push(AssistantParser.new())
+        ngrams.push(ng)
+        grammars.push(gd)
         comp_toks.push(0)
         done.push(mt == 0)
         last_tok.push(0)
-        feed_tok.push(0)
-        feed_pos.push(0)
-        feed_tail.push(1)
+        tail_pos.push(0)
+        seeds.push(sm.next_u64())
         if reqs[a].stream {
             let _ok = try send_sse_headers(fds[a])
         }
     }
 
     let step: u32 = 0
+    let dcut_spec_steps: u64 = 0
+    let dcut_draft_acc: u64 = 0
     while true {
-        let any_alive = false
+        let alive_list: Vec<u64> = []
         for a in 0u64..k {
-            if !done[a] { any_alive = true }
+            if !done[a] { alive_list.push(a) }
         }
-        if !any_alive { break }
+        if alive_list.is_empty() { break }
 
-        for a in 0u64..k {
-            if done[a] { continue }
-            let sl = suffixes[a].len().to_u32()
-            feed_tok[a] = if step < sl { suffixes[a][step.to_u64()] } else { last_tok[a] }
-            feed_pos[a] = shared_lcp + step
-            feed_tail[a] = step + 1
-        }
-        let out_ids = gr.decode_step(feed_tok, feed_pos, feed_tail, k.to_u32())?
+        let n_alive = alive_list.len().to_u32()
+        let raw_w = gr.rows / n_alive
+        let w_max = if raw_w > 4u32 { 4u32 } else if raw_w < 1u32 { 1u32 } else { raw_w }
 
-        for a in 0u64..k {
-            if done[a] { continue }
+        // Pack rows for all alive clients (D-Cut: W = 1..4 tokens/client within gr.rows!).
+        let row_toks: Vec<u32> = []
+        let row_pos: Vec<u32> = []
+        let row_agents: Vec<u32> = []
+        let row_tails: Vec<u32> = []
+        let cli_r0: Vec<u64> = Vec.filled(k, 0u64)
+        let cli_rc: Vec<u32> = Vec.filled(k, 0u32)
+        let cli_is_suf: Vec<bool> = Vec.filled(k, false)
+        let cli_drafts: Vec<Vec<u32>> = [ [] for _a in 0u64..k ]
+        let use_spec = false
+
+        for a in alive_list {
             let sl = suffixes[a].len().to_u32()
-            if step + 1 < sl { continue }
-            let sp = reqs[a].sp
-            let next_id: u32 = if sp.temperature <= 0.0f32 || sp.top_k == 1 {
-                out_ids[a]
-            } else {
-                let logits = gr.read_logits(a.to_u32())?
-                sm.sample(logits, sp)
-            }
-            comp_toks[a] += 1
-            last_tok[a] = next_id
-            let delta = parsers[a].push_token(next_id, tok.token_bytes(next_id), c)
-            let stream_ok = true
-            if reqs[a].stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
-                stream_ok = try { send_sse_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content, "")?; true } catch { GpuError { .. } => false }
-            }
-            if !stream_ok || is_eog(c, next_id) || comp_toks[a].to_u32() >= max_toks[a] {
-                done[a] = true
-                let fin = parsers[a].finish()
-                if reqs[a].stream {
-                    if stream_ok {
-                        if !fin.reasoning.is_empty() || !fin.content.is_empty() {
-                            let _e1 = try send_sse_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content, "")
-                        }
-                        if !parsers[a].tool_calls.is_empty() {
-                            let _e2 = try send_sse_tool_calls(fds[a], cfg.model_name, parsers[a].tool_calls)
-                        } else {
-                            let _e3 = try send_sse_chunk(fds[a], cfg.model_name, "", "", "stop")
-                        }
-                        let _e4 = try send_sse_usage(fds[a], cfg.model_name, seqs[a].len(), reused.to_u64(), comp_toks[a])
-                        let _e5 = try send_all(fds[a], "data: [DONE]\n\n")
-                    }
-                } else {
-                    let body = build_completion_json(cfg.model_name, parsers[a], seqs[a].len(), reused.to_u64(), comp_toks[a])
-                    let _e6 = try send_json(fds[a], "200 OK", body)
+            let tp = tail_pos[a]
+            cli_r0[a] = row_toks.len()
+            if tp < sl {
+                // Burst suffix prefill: up to `w_max` suffix tokens in one GPU step!
+                let rem_suf = sl - tp
+                let take = if rem_suf < w_max { rem_suf } else { w_max }
+                cli_rc[a] = take
+                cli_is_suf[a] = true
+                if take > 1 { use_spec = true }
+                for j in 0u32..take {
+                    row_toks.push(suffixes[a][(tp + j).to_u64()])
+                    row_pos.push(shared_lcp + tp + j)
+                    row_agents.push(a.to_u32())
+                    row_tails.push(tp + j + 1)
                 }
-                let _sw = try std.sys.Net.shutdown_write(fds[a])
+            } else {
+                // Speculative decode: [anchor, draft[0..d]] via GaaD + AdaSpark n-gram!
+                let anchor = last_tok[a]
+                let rem_cap = if gr.cap_t > tp + 1 { gr.cap_t - tp - 1 } else { 0u32 }
+                let rem_tok = if max_toks[a] > comp_toks[a].to_u32() + 1 { max_toks[a] - comp_toks[a].to_u32() - 1 } else { 0u32 }
+                let d_lim = if w_max > 1 { w_max - 1 } else { 0u32 }
+                if rem_cap < d_lim { d_lim = rem_cap }
+                if rem_tok < d_lim { d_lim = rem_tok }
+                let draft: Vec<u32> = []
+                if d_lim > 0 {
+                    if grammars[a].enabled {
+                        draft = grammars[a].speculative_chain(anchor, d_lim)
+                    }
+                    if draft.is_empty() {
+                        draft = ngrams[a].match_continuation(anchor, d_lim)
+                    }
+                }
+                let take = 1u32 + draft.len().to_u32()
+                cli_rc[a] = take
+                cli_is_suf[a] = false
+                if take > 1 { use_spec = true }
+                row_toks.push(anchor)
+                row_pos.push(shared_lcp + tp)
+                row_agents.push(a.to_u32())
+                row_tails.push(tp + 1)
+                for j in 0u64..draft.len() {
+                    let ju = j.to_u32()
+                    row_toks.push(draft[j])
+                    row_pos.push(shared_lcp + tp + 1 + ju)
+                    row_agents.push(a.to_u32())
+                    row_tails.push(tp + 2 + ju)
+                }
+                cli_drafts[a] = draft
+            }
+        }
+
+        // Dispatch packed D-Cut batched spec step (or plain decode_step when every client has W == 1).
+        let out_ids: Vec<u32> = if use_spec || alive_list.len() < k {
+            if use_spec { dcut_spec_steps += 1 }
+            gr.decode_step_batched_spec(row_toks, row_pos, row_agents, row_tails)?
+        } else {
+            gr.decode_step(row_toks, row_pos, row_tails, k.to_u32())?
+        }
+
+        // Verify and stream outputs for every alive client.
+        for a in alive_list {
+            let sl = suffixes[a].len().to_u32()
+            let r0 = cli_r0[a]
+            let rc = cli_rc[a]
+            let sp = reqs[a].sp
+            let greedy = sp.temperature <= 0.0f32 || sp.top_k == 1
+            sm.base_seed = seeds[a]
+
+            if cli_is_suf[a] {
+                tail_pos[a] += rc
+                if tail_pos[a] < sl { continue }
+                // Final suffix token row produced the first completion token!
+                let last_r = (r0 + rc.to_u64() - 1).to_u32()
+                let next_id: u32 = if greedy {
+                    let cand = out_ids[last_r.to_u64()]
+                    if grammars[a].json_mode && grammars[a].in_user_body && !grammars[a].is_token_allowed(cand, tok, c) {
+                        let lg = gr.read_logits(last_r)?
+                        grammars[a].constrain_token(cand, lg, tok, c)
+                    } else { cand }
+                } else {
+                    let lg = gr.read_logits(last_r)?
+                    let cand = sm.sample_at_pos(lg, sp, shared_lcp + sl - 1)
+                    if grammars[a].json_mode && grammars[a].in_user_body {
+                        grammars[a].constrain_token(cand, lg, tok, c)
+                    } else { cand }
+                }
+                comp_toks[a] += 1
+                last_tok[a] = next_id
+                let nb = tok.token_bytes(next_id)
+                let delta = parsers[a].push_token(next_id, nb, c)
+                grammars[a].push_token(next_id, nb, c)
+                let stream_ok = true
+                if reqs[a].stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
+                    stream_ok = try { send_sse_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content, "")?; true } catch { GpuError { .. } => false }
+                }
+                if !stream_ok || is_eog(c, next_id) || comp_toks[a].to_u32() >= max_toks[a] {
+                    done[a] = true
+                    let fin = parsers[a].finish()
+                    if reqs[a].stream {
+                        if stream_ok {
+                            if !fin.reasoning.is_empty() || !fin.content.is_empty() {
+                                let _e1 = try send_sse_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content, "")
+                            }
+                            if !parsers[a].tool_calls.is_empty() {
+                                let _e2 = try send_sse_tool_calls(fds[a], cfg.model_name, parsers[a].tool_calls)
+                            } else {
+                                let _e3 = try send_sse_chunk(fds[a], cfg.model_name, "", "", "stop")
+                            }
+                            let _e4 = try send_sse_usage(fds[a], cfg.model_name, seqs[a].len(), reused.to_u64(), comp_toks[a])
+                            let _e5 = try send_all(fds[a], "data: [DONE]\n\n")
+                        }
+                    } else {
+                        let body = build_completion_json(cfg.model_name, parsers[a], seqs[a].len(), reused.to_u64(), comp_toks[a])
+                        let _e6 = try send_json(fds[a], "200 OK", body)
+                    }
+                    let _sw = try std.sys.Net.shutdown_write(fds[a])
+                }
+            } else {
+                // Speculative verification over [anchor, draft[0..d]]
+                let tp = tail_pos[a]
+                let anchor_in = last_tok[a]
+                let draft = cli_drafts[a]
+                let d_len = draft.len()
+                let committed: u32 = 0
+                let finished = false
+                let stream_ok = true
+
+                for j in 0u64..(d_len + 1) {
+                    let cur_r = (r0 + j).to_u32()
+                    let abs_p = shared_lcp + tp + j.to_u32()
+                    let next_id: u32 = if greedy {
+                        let cand = out_ids[cur_r.to_u64()]
+                        if grammars[a].json_mode && grammars[a].in_user_body && !grammars[a].is_token_allowed(cand, tok, c) {
+                            let lg = gr.read_logits(cur_r)?
+                            grammars[a].constrain_token(cand, lg, tok, c)
+                        } else { cand }
+                    } else {
+                        let lg = gr.read_logits(cur_r)?
+                        let cand = sm.sample_at_pos(lg, sp, abs_p)
+                        if grammars[a].json_mode && grammars[a].in_user_body {
+                            grammars[a].constrain_token(cand, lg, tok, c)
+                        } else { cand }
+                    }
+
+                    // Commit the input token that produced `next_id` into ngram & tail_pos.
+                    ngrams[a].push(if j == 0 { anchor_in } else { draft[j - 1] })
+                    committed += 1
+
+                    comp_toks[a] += 1
+                    last_tok[a] = next_id
+                    let nb = tok.token_bytes(next_id)
+                    let delta = parsers[a].push_token(next_id, nb, c)
+                    grammars[a].push_token(next_id, nb, c)
+                    if reqs[a].stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
+                        stream_ok = try { send_sse_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content, "")?; true } catch { GpuError { .. } => false }
+                    }
+                    if !stream_ok || is_eog(c, next_id) || comp_toks[a].to_u32() >= max_toks[a] {
+                        finished = true
+                        break
+                    }
+                    if j < d_len && next_id == draft[j] {
+                        dcut_draft_acc += 1
+                    } else {
+                        break
+                    }
+                }
+                tail_pos[a] = tp + committed
+                if finished || tail_pos[a] >= gr.cap_t {
+                    done[a] = true
+                    let fin = parsers[a].finish()
+                    if reqs[a].stream {
+                        if stream_ok {
+                            if !fin.reasoning.is_empty() || !fin.content.is_empty() {
+                                let _e1 = try send_sse_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content, "")
+                            }
+                            if !parsers[a].tool_calls.is_empty() {
+                                let _e2 = try send_sse_tool_calls(fds[a], cfg.model_name, parsers[a].tool_calls)
+                            } else {
+                                let _e3 = try send_sse_chunk(fds[a], cfg.model_name, "", "", "stop")
+                            }
+                            let _e4 = try send_sse_usage(fds[a], cfg.model_name, seqs[a].len(), reused.to_u64(), comp_toks[a])
+                            let _e5 = try send_all(fds[a], "data: [DONE]\n\n")
+                        }
+                    } else {
+                        let body = build_completion_json(cfg.model_name, parsers[a], seqs[a].len(), reused.to_u64(), comp_toks[a])
+                        let _e6 = try send_json(fds[a], "200 OK", body)
+                    }
+                    let _sw = try std.sys.Net.shutdown_write(fds[a])
+                }
             }
         }
         step += 1
@@ -775,7 +952,7 @@ priv fn run_batched_chat(fds: [std.os.Fd], reqs: [ParsedChat], mut gr: Graph, mu
     for n in comp_toks { tot_comp += n }
     let secs = (t1 - t0).to_f64() / 1_000_000_000.0
     let agg_tps = if secs > 0.0 { tot_comp.to_f64() / secs } else { 0.0 }
-    std.sys.Stdio.eprintln("batch: clients=$k shared_prefix=$shared_lcp cached=$reused steps=$step total_comp=$tot_comp time=${ms(t1 - t0)} ms (${agg_tps} tok/s agg) gpu_alloc=${gr.g.info(2) / 1048576} MiB")
+    std.sys.Stdio.eprintln("batch: clients=$k shared_prefix=$shared_lcp cached=$reused steps=$step dcut_spec_steps=$dcut_spec_steps dcut_draft_acc=$dcut_draft_acc total_comp=$tot_comp time=${ms(t1 - t0)} ms (${agg_tps} tok/s agg) gpu_alloc=${gr.g.info(2) / 1048576} MiB")
 }
 
 /// Runs the OpenAI-compatible localhost HTTP/SSE server loop with solo DFlash-2 fast path
@@ -934,6 +1111,7 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
     let max_tokens = if max_tokens_u64.to_u32() > cap_avail { cap_avail } else { max_tokens_u64.to_u32() }
 
     let parser = AssistantParser.new()
+    let gd = GrammarDrafter.new(tok, req.tool_specs, req.json_mode, req.json_keys, true)
     let comp_toks: u64 = 0
     if stream { send_sse_headers(fd)? }
 
@@ -944,15 +1122,19 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
         let greedy = sp.temperature <= 0.0f32 || sp.top_k == 1
         let track_active = !pc.active_tokens.is_empty() && pc.active_tokens.len().to_u32() == gr.prefix_len
         let pos0 = gr.prefix_len
-        let (am0, lg0) = gr.verify_block([cur_tok], dfs[0], !greedy, false)?
+        let (am0, lg0) = gr.verify_block([cur_tok], dfs[0], !greedy || gd.json_mode, false)?
         gr.prefix_len = pos0 + 1
         dfs[0].ingest_ctx(1, pos0)?
+        dfs[0].ngram.push(cur_tok)
         if track_active { pc.active_tokens.push(cur_tok) }
 
-        let first_id = if greedy { am0[0] } else { sm.sample_at_pos(lg0, sp, pos0) }
+        let raw_first = if greedy { am0[0] } else { sm.sample_at_pos(lg0, sp, pos0) }
+        let first_id = if gd.json_mode && gd.in_user_body { gd.constrain_token(raw_first, lg0, tok, c) } else { raw_first }
         if max_tokens > 0 {
             comp_toks += 1
-            let delta0 = parser.push_token(first_id, tok.token_bytes(first_id), c)
+            let fb0 = tok.token_bytes(first_id)
+            let delta0 = parser.push_token(first_id, fb0, c)
+            gd.push_token(first_id, fb0, c)
             if stream && (!delta0.reasoning.is_empty() || !delta0.content.is_empty()) {
                 send_sse_chunk(fd, cfg.model_name, delta0.reasoning, delta0.content, "")?
             }
@@ -960,7 +1142,7 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
                 let anchor = first_id
                 while comp_toks.to_u32() < max_tokens {
                     let rem = max_tokens - comp_toks.to_u32()
-                    let cyc = dflash_cycle(mut gr, mut dfs[0], anchor, rem, sp, mut sm, false)?
+                    let cyc = dflash_cycle_gaad(mut gr, mut dfs[0], anchor, rem, sp, mut sm, false, mut gd, tok)?
                     df_cycles += 1
                     if track_active {
                         pc.active_tokens.push(anchor)
@@ -970,7 +1152,9 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
                     }
                     let stop = for next_id in cyc.emitted {
                         comp_toks += 1
-                        let delta = parser.push_token(next_id, tok.token_bytes(next_id), c)
+                        let nb = tok.token_bytes(next_id)
+                        let delta = parser.push_token(next_id, nb, c)
+                        gd.push_token(next_id, nb, c)
                         if stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
                             send_sse_chunk(fd, cfg.model_name, delta.reasoning, delta.content, "")?
                         }
@@ -988,13 +1172,19 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
         for step in 0u32..max_tokens {
             let next_id: u32 = if sp.temperature <= 0.0f32 || sp.top_k == 1 {
                 let ids = gr.decode_step([cur], [gr.prefix_len + step], [step + 1], 1)?
-                ids[0]
+                if gd.json_mode && gd.in_user_body && !gd.is_token_allowed(ids[0], tok, c) {
+                    let lg = gr.read_logits(0)?
+                    gd.constrain_token(ids[0], lg, tok, c)
+                } else { ids[0] }
             } else {
                 let logits = gr.decode_logits_one(cur, gr.prefix_len + step, step + 1)?
-                sm.sample_at_pos(logits, sp, gr.prefix_len + step)
+                let cand = sm.sample_at_pos(logits, sp, gr.prefix_len + step)
+                if gd.json_mode && gd.in_user_body { gd.constrain_token(cand, logits, tok, c) } else { cand }
             }
             comp_toks += 1
-            let delta = parser.push_token(next_id, tok.token_bytes(next_id), c)
+            let nb = tok.token_bytes(next_id)
+            let delta = parser.push_token(next_id, nb, c)
+            gd.push_token(next_id, nb, c)
             if stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
                 send_sse_chunk(fd, cfg.model_name, delta.reasoning, delta.content, "")?
             }
@@ -1008,7 +1198,7 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
     }
     if use_df && df_cycles > 0 {
         let mean_acc = (comp_toks - 1).to_f64() / df_cycles.to_f64()
-        std.sys.Stdio.eprintln("req: prompt=${prompt_toks} cached=${cached_toks} comp=${comp_toks} dflash_cycles=${df_cycles} mean_acc=$mean_acc tools=${parser.tool_calls.len()} gpu_alloc=${g.info(2) / 1048576} MiB")
+        std.sys.Stdio.eprintln("req: prompt=${prompt_toks} cached=${cached_toks} comp=${comp_toks} dflash_cycles=${df_cycles} mean_acc=$mean_acc gaad_forced_skip=${gd.forced_tokens_skipped} gaad_grafts=${gd.grafted_chains} tools=${parser.tool_calls.len()} gpu_alloc=${g.info(2) / 1048576} MiB")
     } else {
         std.sys.Stdio.eprintln("req: prompt=${prompt_toks} cached=${cached_toks} comp=${comp_toks} tools=${parser.tool_calls.len()} gpu_alloc=${g.info(2) / 1048576} MiB")
     }

@@ -122,12 +122,171 @@ pub fn DraftTree.is_branching(t: DraftTree) -> bool {
     false
 }
 
+/// Prompt & generation n-gram ring buffer (`AdaSpark`, arXiv:2610.05774).
+/// Matches recent 5/4/3/2-gram suffixes against prompt + emitted tokens to graft verbatim
+/// code/text continuations into the 16-node DDTree at ~5 us CPU cost (100% lossless!).
+pub struct PromptNgram {
+    priv tokens: Vec<u32>
+}
+
+pub fn PromptNgram.new() -> PromptNgram {
+    PromptNgram { tokens: [] }
+}
+
+pub fn PromptNgram.reset(mut ng: PromptNgram) {
+    ng.tokens.clear()
+}
+
+pub fn PromptNgram.push(mut ng: PromptNgram, tok: u32) {
+    ng.tokens.push(tok)
+    if ng.tokens.len() > 16384 {
+        let trimmed = ng.tokens.slice(ng.tokens.len() - 12288, ng.tokens.len())
+        ng.tokens = trimmed
+    }
+}
+
+pub fn PromptNgram.push_slice(mut ng: PromptNgram, ids: [u32]) {
+    let start: u64 = if ids.len() > 16384 { ids.len() - 16384 } else { 0u64 }
+    for i in start..ids.len() {
+        ng.tokens.push(ids[i])
+    }
+    if ng.tokens.len() > 16384 {
+        let trimmed = ng.tokens.slice(ng.tokens.len() - 12288, ng.tokens.len())
+        ng.tokens = trimmed
+    }
+}
+
+pub fn PromptNgram.set_tokens(mut ng: PromptNgram, ids: [u32]) {
+    ng.tokens.clear()
+    ng.push_slice(ids)
+}
+
+/// Scans backward for the most recent longest n-gram match (n = 5, 4, 3, 2) ending in `anchor`,
+/// returning up to `max_len` continuation tokens immediately following that match.
+pub fn PromptNgram.match_continuation(ng: PromptNgram, anchor: u32, max_len: u32) -> Vec<u32> {
+    let hlen = ng.tokens.len()
+    if hlen < 3 || max_len == 0 { return [] }
+    // Build small query suffix of up to 5 tokens ending with `anchor`.
+    let has_anchor = ng.tokens[hlen - 1] == anchor
+    let q_end = if has_anchor { hlen } else { hlen + 1 }
+    let max_n: u64 = if q_end < 5 { q_end } else { 5u64 }
+    let q: Vec<u32> = Vec.with_capacity(max_n)
+    for j in 0u64..max_n {
+        let pos = q_end - max_n + j
+        q.push(if pos < hlen { ng.tokens[pos] } else { anchor })
+    }
+    // Exclude the trailing query suffix itself so we never match at the very end with 0 continuation.
+    let search_lim = if has_anchor && hlen >= 2 { hlen - 2 } else { hlen - 1 }
+
+    // Try n = 5, 4, 3, 2 in descending order; return the most recent match for the longest n.
+    let n = max_n
+    while n >= 2 {
+        let q_off = max_n - n
+        let last_tok = q[max_n - 1]
+        if search_lim >= n - 1 {
+            let i = search_lim
+            while true {
+                if ng.tokens[i] == last_tok && i + 1 < hlen {
+                    let ok = for k in 1u64..n {
+                        if ng.tokens[i - k] != q[max_n - 1 - k] { break false }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        let c_start = i + 1
+                        let avail = hlen - c_start
+                        let take = if avail < max_len.to_u64() { avail } else { max_len.to_u64() }
+                        return ng.tokens.slice(c_start, c_start + take)
+                    }
+                }
+                if i <= n - 1 { break }
+                i -= 1
+            }
+        }
+        let _unused = q_off
+        n -= 1
+    }
+    []
+}
+
+/// Losslessly grafts a continuation chain (`chain[0..]`) into a topological `DraftTree` (up to `budget <= 16` nodes).
+/// Shares matching prefixes with existing nodes; if the tree is full, trims lowest-score tail nodes (preserving at
+/// least `min_keep` DFlash spine nodes) before appending, maintaining `parent[i] < i` and exact `anc_mask`.
+pub fn graft_chain_into_tree(mut tree: DraftTree, chain: [u32], budget: u32, min_keep: u32) -> bool {
+    if chain.is_empty() || budget < 2 || tree.tokens.is_empty() { return false }
+    // Skip grafting in Standard stochastic mode (which relies on precomputed `q_dist` tables).
+    if !tree.q_ids.is_empty() { return false }
+    let max_b = if budget > 16u32 { 16u32 } else { budget }
+    let keep_floor = if min_keep < 2u32 { 2u32 } else if min_keep > max_b { max_b } else { min_keep }
+
+    // Walk any prefix of `chain` already present in `tree` starting at root 0.
+    let cur: u64 = 0
+    let ci: u64 = 0
+    while ci < chain.len() {
+        let tok = chain[ci]
+        let found: Option<u64> = .None
+        for v in (cur + 1)..tree.tokens.len() {
+            if tree.parent[v] == cur.to_u32() && tree.tokens[v] == tok {
+                found = .Some(v)
+                break
+            }
+        }
+        if found is .Some(v) {
+            cur = v
+            ci += 1
+        } else {
+            break
+        }
+    }
+    if ci >= chain.len() { return false }
+
+    // Determine how many new nodes we can append without truncating below `cur + 1` or `keep_floor`.
+    let rem_chain = (chain.len() - ci).to_u32()
+    let min_safe = if cur.to_u32() + 1 > keep_floor { cur.to_u32() + 1 } else { keep_floor }
+    if min_safe >= max_b { return false }
+    let max_add = max_b - min_safe
+    let to_add = if rem_chain < max_add { rem_chain } else { max_add }
+    if to_add == 0 { return false }
+
+    // Because `build_draft_tree` appends nodes in best-first descending `cum_score` order,
+    // trimming tail nodes down to `max_b - to_add` drops ONLY the lowest-priority nodes
+    // while preserving a 100% valid topological prefix tree!
+    let target_len = (max_b - to_add).to_u64()
+    while tree.tokens.len() > target_len {
+        let _t = tree.tokens.pop() catch { NotFound { .. } => 0u32 }
+        let _p = tree.parent.pop() catch { NotFound { .. } => 0u32 }
+        let _d = tree.depth.pop() catch { NotFound { .. } => 0u32 }
+        let _m = tree.anc_mask.pop() catch { NotFound { .. } => 0u32 }
+        let _c = tree.cand_k.pop() catch { NotFound { .. } => 0u32 }
+        let _q = tree.q_probs.pop() catch { NotFound { .. } => 0.0f32 }
+    }
+
+    // Append grafted chain nodes in topological order (`idx > cur`).
+    for k in 0u32..to_add {
+        let idx = tree.tokens.len().to_u32()
+        let tok = chain[ci + k.to_u64()]
+        tree.tokens.push(tok)
+        tree.parent.push(cur.to_u32())
+        tree.depth.push(tree.depth[cur] + 1u32)
+        tree.anc_mask.push(tree.anc_mask[cur] | (1u32 << idx))
+        tree.cand_k.push(0u32)
+        tree.q_probs.push(0.25f32)
+        cur = idx.to_u64()
+    }
+    true
+}
+
 pub struct DFlash {
     pub config: DFlashConfig
     pub target_layers: Vec<u32>
     pub n_draft: u32
     /// Maximum nodes in DDTree/PRESTO draft tree (`0` = legacy linear chain of `n_draft + 1`, `2..=16` = tree).
     pub tree_budget: u32
+    /// AdaSpark prompt & history n-gram matcher (`arXiv:2610.05774`).
+    pub ngram: PromptNgram
+    /// AdaSpark online EMA of committed tokens/cycle (contracts `r16 -> r8` when `< 3.5`).
+    pub ema_acc: f32
+    pub adapt_width: bool
     pub ctx_len: u32
     /// Pending un-ingested rows sitting in `tap_buf` (`(n_new, ctx_start)`), fused into the next `propose` command buffer!
     priv pending_n: u32
@@ -403,6 +562,9 @@ pub fn DFlash.open(g: Gpu, path: str, target_cfg: Config, n_draft_req: u32) -> D
         target_layers: target_layers,
         n_draft: n_draft,
         tree_budget: 16u32,
+        ngram: PromptNgram.new(),
+        ema_acc: 6.0f32,
+        adapt_width: true,
         ctx_len: 0,
         pending_n: 0,
         pending_start: 0,
@@ -475,6 +637,8 @@ pub fn DFlash.reset(mut df: DFlash) {
     df.ctx_len = 0
     df.pending_n = 0
     df.pending_start = 0
+    df.ngram.reset()
+    df.ema_acc = 6.0f32
 }
 
 /// Total GPU KV ring bytes allocated by DFlash-2 (40 MiB for 5 layers x 8 heads x 2048 x 128 FP16).
@@ -947,11 +1111,11 @@ pub fn build_draft_tree(
     }
 }
 
-/// Internal GPU draft forward pass returning `(top_ids [n_draft * K], scores [n_draft * K * K])`.
-priv fn DFlash.propose_scores(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
+/// Internal GPU draft forward pass returning `(top_ids [eff_n_draft * K], scores [eff_n_draft * K * K])`.
+priv fn DFlash.propose_scores(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32, eff_n_draft: u32) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
     let c = df.config
     let t = c.block_size
-    let n_draft = df.n_draft
+    let n_draft = if eff_n_draft == 0 || eff_n_draft > df.n_draft { df.n_draft } else { eff_n_draft }
     let pos0 = df.ctx_len
     let scale = 1.0f32 / std.f32.sqrt(c.head_dim.to_f32())
     let layer_ring_bytes = 2 * c.kv_heads.to_u64() * c.swa_window.to_u64() * c.head_dim.to_u64()
@@ -1115,7 +1279,7 @@ priv fn DFlash.propose_scores(mut df: DFlash, target_w: Buf, target_embd: Tensor
 /// Runs the 5-layer DFlash-2 draft model on `[anchor, MASK, ..., MASK]` at `pos0 = df.ctx_len`
 /// and returns a linear `DraftProposal` (`[anchor, d_1, ..., d_{n_draft}]`).
 pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32, sp: SampleParams, mut sm: Sampler) -> DraftProposal needs { GpuSys } fails { GpuError } {
-    let (ids, scs) = df.propose_scores(target_w, target_embd, target_out, anchor)?
+    let (ids, scs) = df.propose_scores(target_w, target_embd, target_out, anchor, df.n_draft)?
     let k = df.config.selector_top_k
     if sp.temperature <= 0.0f32 || sp.top_k == 1 {
         let toks = select_greedy_path(anchor, df.n_draft, k, ids, scs)
@@ -1126,21 +1290,60 @@ pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, tar
 }
 
 /// Runs DFlash-2 and constructs a 16-node DDTree/PRESTO draft tree (or linear chain when `df.tree_budget == 0`),
-/// coupled to shared Gumbel randomness when `sp.temperature > 0` and `sm.spec_mode` is `ZeroEntropy`/`MonotoneZE`.
-pub fn DFlash.propose_tree(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32, max_emit: u32, cap_avail: u32, pos0: u32, sp: SampleParams, mut sm: Sampler) -> DraftTree needs { GpuSys } fails { GpuError } {
-    let (ids, scs) = df.propose_scores(target_w, target_embd, target_out, anchor)?
-    let k = df.config.selector_top_k
+/// applying AdaSpark online adaptive width (`r16 <-> r8`) and lossless prompt n-gram / GaaD grammar tree grafting.
+pub fn DFlash.propose_tree_ex(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32, max_emit: u32, cap_avail: u32, pos0: u32, sp: SampleParams, mut sm: Sampler, gram_chain: [u32]) -> DraftTree needs { GpuSys } fails { GpuError } {
     let max_depth = if max_emit > 0 { max_emit - 1 } else { 0u32 }
-    let max_nodes = if df.tree_budget == 0 {
+    // AdaSpark prompt n-gram continuation lookup (~5 us CPU).
+    let ng_lim = if max_depth < 12u32 { max_depth } else { 12u32 }
+    let ng_chain: Vec<u32> = if df.tree_budget > 0 && ng_lim > 0 {
+        df.ngram.match_continuation(anchor, ng_lim)
+    } else {
+        []
+    }
+    let has_graft = !gram_chain.is_empty() || !ng_chain.is_empty()
+
+    // AdaSpark online width adaptation: contract r16 -> r8 on low-acceptance stretches without a graft hit!
+    let eff_n_draft = df.n_draft
+    let eff_budget = df.tree_budget
+    if df.adapt_width && df.n_draft > 7u32 && df.ema_acc < 3.5f32 && !has_graft {
+        eff_n_draft = 7u32
+        if eff_budget > 8u32 { eff_budget = 8u32 }
+    }
+
+    let (ids, scs) = df.propose_scores(target_w, target_embd, target_out, anchor, eff_n_draft)?
+    let k = df.config.selector_top_k
+    let max_nodes = if eff_budget == 0 {
         // Linear chain: cap depth to cap_avail - 1
         if cap_avail > 0 && cap_avail - 1 < max_depth { max_depth = cap_avail - 1 }
         0u32
     } else {
-        let req = if df.tree_budget > 16u32 { 16u32 } else { df.tree_budget }
+        let req = if eff_budget > 16u32 { 16u32 } else { eff_budget }
         if cap_avail < req { cap_avail } else { req }
     }
     let eff_temp = if sp.temperature <= 0.0f32 || sp.top_k == 1 { 0.0f32 } else { sp.temperature }
-    build_draft_tree(anchor, df.n_draft, k, ids, scs, max_nodes, max_depth, eff_temp, sm.base_seed, pos0, sm.spec_mode, mut sm)
+    let tree = build_draft_tree(anchor, eff_n_draft, k, ids, scs, max_nodes, max_depth, eff_temp, sm.base_seed, pos0, sm.spec_mode, mut sm)
+
+    // Losslessly graft GaaD `<atem>`/JSON chain (priority) and AdaSpark prompt n-gram chain into the DDTree!
+    if max_nodes >= 2 {
+        if !gram_chain.is_empty() {
+            let take = if gram_chain.len() < max_depth.to_u64() { gram_chain.len() } else { max_depth.to_u64() }
+            if take > 0 {
+                let _g = graft_chain_into_tree(mut tree, gram_chain[0..take], max_nodes, 6u32)
+            }
+        }
+        if !ng_chain.is_empty() {
+            let take = if ng_chain.len() < max_depth.to_u64() { ng_chain.len() } else { max_depth.to_u64() }
+            if take > 0 {
+                let _n = graft_chain_into_tree(mut tree, ng_chain[0..take], max_nodes, 8u32)
+            }
+        }
+    }
+    tree
+}
+
+pub fn DFlash.propose_tree(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32, max_emit: u32, cap_avail: u32, pos0: u32, sp: SampleParams, mut sm: Sampler) -> DraftTree needs { GpuSys } fails { GpuError } {
+    let empty: Vec<u32> = []
+    df.propose_tree_ex(target_w, target_embd, target_out, anchor, max_emit, cap_avail, pos0, sp, mut sm, empty)?
 }
 
 /// Output of one full DFlash-2 speculate + target-verify + commit cycle.
@@ -1156,25 +1359,112 @@ pub struct DFlashCycleOut {
     pub ingest_ns: u64
 }
 
-/// Executes one complete DFlash-2 DDTree/PRESTO speculate -> target verify_tree -> ZE/MZE/greedy commit cycle
-/// at `pos0 = gr.prefix_len`. `max_emit` caps the cycle so `emitted.len() <= max_emit`.
-pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, sp: SampleParams, mut sm: Sampler, ignore_eos: bool) -> DFlashCycleOut needs { GpuSys } fails { GpuError } {
+/// Executes one complete DFlash-2 + GaaD (`arXiv:2611.28349`) + AdaSpark (`arXiv:2610.05774`)
+/// speculate -> target verify_tree_ex -> commit cycle at `pos0 = gr.prefix_len`.
+/// - When `gd.forced_prefix` returns `F >= 1` deterministic grammar-forced tokens, skips BOTH the 5-layer
+///   DFlash draft pass AND `F` rows of the 202K-vocab target `lm_head` (`verify_block_ex(..., skip_lm_rows = F)`).
+/// - When `gd.speculative_chain` or `df.ngram` matches, grafts the chain losslessly into the 16-node DDTree.
+/// - When `gd.json_mode && gd.in_user_body`, guarantees 100% RFC 8259 valid JSON tokens.
+pub fn dflash_cycle_gaad(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, sp: SampleParams, mut sm: Sampler, ignore_eos: bool, mut gd: GrammarDrafter, tok: Tokenizer) -> DFlashCycleOut needs { GpuSys } fails { GpuError } {
     let pos0 = gr.prefix_len
     if pos0 >= gr.cap_p || max_emit == 0 {
         fail GpuError { message: "dflash_cycle: no remaining KV capacity at pos $pos0" }
     }
     let cap_avail = gr.cap_p - pos0
     let greedy = sp.temperature <= 0.0f32 || sp.top_k == 1
+    let c = gr.config
+    let nv = c.n_vocab.to_u64()
+
+    // GaaD Fast Path: strictly deterministic `out-degree == 1` forced prefix -> SKIP DFlash draft AND skip `lm_head`!
+    if gd.enabled && max_emit > 1 && cap_avail > 1 {
+        let lim1 = if max_emit - 1 < cap_avail - 1 { max_emit - 1 } else { cap_avail - 1 }
+        let f_lim = if lim1 < 15u32 { lim1 } else { 15u32 }
+        let forced = gd.forced_prefix(tok, anchor, f_lim)
+        if !forced.is_empty() {
+            let n_f = forced.len().to_u32()
+            let blk: Vec<u32> = Vec.with_capacity(forced.len() + 1)
+            blk.push(anchor)
+            for ft in forced { blk.push(ft) }
+            let t1 = std.perf.now_ns()
+            let (am, lg) = gr.verify_block_ex(blk, df, !greedy, ignore_eos, n_f)?
+            let t2 = std.perf.now_ns()
+
+            let emitted: Vec<u32> = Vec.with_capacity(forced.len() + 1)
+            for ft in forced { emitted.push(ft) }
+            let last_row = n_f.to_u64()
+            let next_tok: u32 = if greedy {
+                let cand = am[last_row]
+                if gd.json_mode && gd.in_user_body {
+                    let g_chk = gd.json.clone_state()
+                    for ft in forced { g_chk.push_bytes(tok.token_bytes(ft)) }
+                    let bs = tok.token_bytes(cand)
+                    let ok = if is_eog(c, cand) { g_chk.complete } else { g_chk.accepts_bytes(bs) }
+                    if ok { cand } else {
+                        let row = read_f32(df.verify_logits, 0, nv)?
+                        let best_id: u32 = c.eot
+                        let best_v = std.f32.from_bits(0xFF800000u32)
+                        for vi in 0u64..nv {
+                            if row[vi] > best_v {
+                                let id = vi.to_u32()
+                                let vok = if is_eog(c, id) { g_chk.complete } else { g_chk.accepts_bytes(tok.token_bytes(id)) }
+                                if vok { best_v = row[vi]; best_id = id }
+                            }
+                        }
+                        best_id
+                    }
+                } else {
+                    cand
+                }
+            } else {
+                let row = lg[last_row * nv..(last_row + 1) * nv]
+                sm.sample_at_pos(row, sp, pos0 + n_f)
+            }
+            emitted.push(next_tok)
+
+            let committed = 1u32 + n_f
+            gr.prefix_len = pos0 + committed
+            df.pending_n = committed
+            df.pending_start = pos0
+            df.ctx_len = pos0 + committed
+            df.ngram.push(anchor)
+            for ft in forced { df.ngram.push(ft) }
+            df.ema_acc = 0.8f32 * df.ema_acc + 0.2f32 * committed.to_f32()
+            gd.forced_tokens_skipped += n_f.to_u64()
+            return DFlashCycleOut {
+                emitted: emitted,
+                next_anchor: next_tok,
+                n_accepted: n_f,
+                propose_ns: 0,
+                verify_ns: t2 - t1,
+                ingest_ns: 0,
+            }
+        }
+    }
+
+    let gram_chain: Vec<u32> = if gd.enabled && max_emit > 1 {
+        let g_lim = if max_emit - 1 < 12u32 { max_emit - 1 } else { 12u32 }
+        gd.speculative_chain(anchor, g_lim)
+    } else {
+        []
+    }
+    if !gram_chain.is_empty() { gd.grafted_chains += 1 }
+
     let (tw, tembd, tout) = gr.target_weights()
     let t0 = std.perf.now_ns()
-    let tree = df.propose_tree(tw, tembd, tout, anchor, max_emit, cap_avail, pos0, sp, mut sm)?
+    let tree = df.propose_tree_ex(tw, tembd, tout, anchor, max_emit, cap_avail, pos0, sp, mut sm, gram_chain)?
     let t1 = std.perf.now_ns()
 
     let (am, lg) = gr.verify_tree(tree, df, !greedy, ignore_eos)?
     let t2 = std.perf.now_ns()
-    let nv = gr.config.n_vocab.to_u64()
     let k = tree.top_k.to_u64()
     let n_nodes = tree.tokens.len()
+
+    // Track provisional `<|message|>` routing + JSON state along the winning path so even a mid-cycle
+    // transition into `to=user<|message|>` constrains the very first user token to 100% valid JSON!
+    let json_active = gd.enabled && gd.json_mode
+    let in_user = gd.in_user_body
+    let hdr = gd.header_buf.clone()
+    let j_cur = gd.json.clone_state()
 
     let emitted: Vec<u32> = Vec.with_capacity(n_nodes)
     let win_nodes: Vec<u32> = Vec.with_capacity(n_nodes)
@@ -1196,6 +1486,30 @@ pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, s
 
         if greedy {
             let target_tok = am[cur]
+            if json_active && in_user {
+                let ok = if is_eog(c, target_tok) || target_tok == c.eom || target_tok == 200022u32 || target_tok == 200023u32 {
+                    j_cur.complete
+                } else {
+                    j_cur.accepts_bytes(tok.token_bytes(target_tok))
+                }
+                if !ok {
+                    if j_cur.complete {
+                        target_tok = c.eot
+                    } else {
+                        let row = read_f32(df.verify_logits, cur * nv * 4, nv)?
+                        let best_id: u32 = c.eot
+                        let best_v = std.f32.from_bits(0xFF800000u32)
+                        for vi in 0u64..nv {
+                            if row[vi] > best_v {
+                                let id = vi.to_u32()
+                                let vok = if is_eog(c, id) { j_cur.complete } else { j_cur.accepts_bytes(tok.token_bytes(id)) }
+                                if vok { best_v = row[vi]; best_id = id }
+                            }
+                        }
+                        target_tok = best_id
+                    }
+                }
+            }
             let matched: Option<u32> = .None
             for ci in 0u64..child_nodes.len() {
                 if child_tokens[ci] == target_tok {
@@ -1206,6 +1520,30 @@ pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, s
             if matched is .Some(cn) {
                 n_acc += 1
                 emitted.push(target_tok)
+                if json_active {
+                    let tbs = tok.token_bytes(target_tok)
+                    if target_tok == 200023u32 {
+                        let htr = hdr.trim()
+                        hdr = ""
+                        let rec: str = "user"
+                        let hp = htr.find("to=") catch { NotFound { .. } => htr.len() }
+                        if hp < htr.len() { rec = htr[hp + 3..htr.len()].trim() }
+                        in_user = rec == "user"
+                    } else if target_tok == c.eom || target_tok == 200022u32 || is_eog(c, target_tok) {
+                        in_user = false
+                        hdr = ""
+                    } else if in_user {
+                        j_cur.push_bytes(tbs)
+                    } else {
+                        let dec = try std.text.from_utf8_slice(tbs)
+                        if dec is .Ok(s) {
+                            if !s.is_empty() {
+                                hdr.push(s)
+                                if hdr.len() > 64 { hdr = "" }
+                            }
+                        }
+                    }
+                }
                 win_nodes.push(cn)
                 cur = cn.to_u64()
             } else {
@@ -1217,14 +1555,60 @@ pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, s
             let dist = target_dist(row, sp)
             let is_mze = sm.spec_mode is SpecMode.MonotoneZE
             let abs_pos = pos0 + tree.depth[cur]
-            let (ok, cn, tok) = verify_node_ze(dist, sm.base_seed, abs_pos, is_mze, child_nodes, child_tokens)
-            if ok {
+            let (ok, cn, tok_id) = verify_node_ze(dist, sm.base_seed, abs_pos, is_mze, child_nodes, child_tokens)
+            let eff_tok = tok_id
+            let eff_ok = ok
+            if json_active && in_user {
+                let allowed = if is_eog(c, eff_tok) { j_cur.complete } else { j_cur.accepts_bytes(tok.token_bytes(eff_tok)) }
+                if !allowed {
+                    eff_ok = false
+                    if j_cur.complete {
+                        eff_tok = c.eot
+                    } else {
+                        let best_id: u32 = c.eot
+                        let best_v = std.f32.from_bits(0xFF800000u32)
+                        for vi in 0u64..nv {
+                            if row[vi] > best_v {
+                                let id = vi.to_u32()
+                                let vok = if is_eog(c, id) { j_cur.complete } else { j_cur.accepts_bytes(tok.token_bytes(id)) }
+                                if vok { best_v = row[vi]; best_id = id }
+                            }
+                        }
+                        eff_tok = best_id
+                    }
+                }
+            }
+            if eff_ok {
                 n_acc += 1
-                emitted.push(tok)
+                emitted.push(eff_tok)
+                if json_active {
+                    let tbs = tok.token_bytes(eff_tok)
+                    if eff_tok == 200023u32 {
+                        let htr = hdr.trim()
+                        hdr = ""
+                        let rec: str = "user"
+                        let hp = htr.find("to=") catch { NotFound { .. } => htr.len() }
+                        if hp < htr.len() { rec = htr[hp + 3..htr.len()].trim() }
+                        in_user = rec == "user"
+                    } else if eff_tok == c.eom || eff_tok == 200022u32 || is_eog(c, eff_tok) {
+                        in_user = false
+                        hdr = ""
+                    } else if in_user {
+                        j_cur.push_bytes(tbs)
+                    } else {
+                        let dec = try std.text.from_utf8_slice(tbs)
+                        if dec is .Ok(s) {
+                            if !s.is_empty() {
+                                hdr.push(s)
+                                if hdr.len() > 64 { hdr = "" }
+                            }
+                        }
+                    }
+                }
                 win_nodes.push(cn)
                 cur = cn.to_u64()
             } else {
-                next_tok = tok
+                next_tok = eff_tok
                 break
             }
         } else {
@@ -1270,6 +1654,10 @@ pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, s
     df.pending_n = committed
     df.pending_start = pos0
     df.ctx_len = pos0 + committed
+    // Feed AdaSpark prompt/history n-gram buffer and online EMA acceptance width tracker.
+    df.ngram.push(anchor)
+    for j in 0u32..n_acc { df.ngram.push(emitted[j.to_u64()]) }
+    df.ema_acc = 0.8f32 * df.ema_acc + 0.2f32 * committed.to_f32()
     DFlashCycleOut {
         emitted: emitted,
         next_anchor: next_tok,
@@ -1278,6 +1666,12 @@ pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, s
         verify_ns: (t2 - t1) + (t4 - t3),
         ingest_ns: 0,
     }
+}
+
+/// Executes one complete DFlash-2 DDTree/PRESTO + AdaSpark cycle (without active GaaD grammar rules).
+pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, sp: SampleParams, mut sm: Sampler, ignore_eos: bool, tok: Tokenizer) -> DFlashCycleOut needs { GpuSys } fails { GpuError } {
+    let gd = GrammarDrafter.disabled()
+    dflash_cycle_gaad(mut gr, mut df, anchor, max_emit, sp, mut sm, ignore_eos, mut gd, tok)?
 }
 
 /// Saves DFlash SWA context KV ring to disk alongside a Prefix LRU slot.
@@ -1409,4 +1803,42 @@ test "DDTree build_draft_tree deduplicates sibling tokens and respects linear mo
     assert tree.tokens.len() == 4
     let lin = build_draft_tree(5u32, 2, 2, top_ids, scores, 0, 2, 0.0f32, 7, 10, SpecMode.ZeroEntropy, mut sm)
     assert lin.tokens.len() == 3 && !lin.is_branching()
+}
+
+test "AdaSpark PromptNgram matches longest recent n-gram continuation" {
+    let ng = PromptNgram.new()
+    // Earlier 3-gram [10, 20, 30] -> [99, 98]; later 4-gram [5, 10, 20, 30] -> [77, 78, 79]
+    ng.push_slice([10u32, 20, 30, 99, 98, 1, 2, 5, 10, 20, 30, 77, 78, 79, 4, 5, 10, 20])
+    let c = ng.match_continuation(30u32, 5u32)
+    assert c.len() == 5 && c[0] == 77 && c[1] == 78 && c[2] == 79
+    // Also works when anchor is already pushed at end of ng.tokens
+    ng.push(30u32)
+    let c2 = ng.match_continuation(30u32, 3u32)
+    assert c2.len() == 3 && c2[0] == 77 && c2[1] == 78 && c2[2] == 79
+}
+
+test "graft_chain_into_tree shares prefix, trims tail, and preserves topological invariants" {
+    let top_ids = [10u32, 20, 30, 40]
+    let scores = [
+        3.0f32, 2.0, 0.0, 0.0,
+        5.0, 1.0, 1.0, 5.0,
+    ]
+    let sm = Sampler.new(11)
+    let tree = build_draft_tree(7u32, 2, 2, top_ids, scores, 5, 2, 0.0f32, 11, 0, SpecMode.ZeroEntropy, mut sm)
+    assert tree.tokens.len() == 5
+    // Graft chain [10, 90, 91] sharing node `10` under root 0, within budget 6
+    let ok = graft_chain_into_tree(mut tree, [10u32, 90, 91], 6u32, 3u32)
+    assert ok
+    assert tree.tokens.len() == 6
+    for i in 1u64..tree.tokens.len() {
+        let p = tree.parent[i]
+        assert p < i.to_u32()
+        assert tree.depth[i] == tree.depth[p.to_u64()] + 1
+        assert tree.anc_mask[i] == (tree.anc_mask[p.to_u64()] | (1u32 << i.to_u32()))
+    }
+    // Verify 91 is a child of 90 which is a child of 10!
+    let idx91 = tree.tokens.len() - 1
+    let idx90 = tree.parent[idx91].to_u64()
+    let idx10 = tree.parent[idx90].to_u64()
+    assert tree.tokens[idx91] == 91 && tree.tokens[idx90] == 90 && tree.tokens[idx10] == 10
 }

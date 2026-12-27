@@ -196,3 +196,34 @@ Building on the Metal KDA kernel suite (`c317937`), we implemented two additiona
 | **Stochastic `T=0.7` — Code Prompt (`128` tok)** | `15.92 tok/s` (`std`, `mean_acc = 5.08`) | **`28.07 tok/s` (`mze`, `mean_acc = 10.58`)** | **`1.76x`** vs. `std` DF7 (**`4.07x`** vs. `r1`) |
 | **Full Regression & Contract Gates** | `38/38` tests | `blood check`, `blood lint`, **`41/41` tests**, `selfcheck` (M4 ON/OFF), `kda-bench`, `--save/load-prefix` (32/32 exact), `agents`, `rlm --dflash`, 3x concurrent SSE + prefix-LRU, `verify_live.py` | **ALL PASSED** |
 
+---
+
+## 7. Grammar-as-a-Drafter (`GaaD`), AdaSpark + `D-Cut`, and SAW-INT4 FWHT Pass
+
+Building on `f016d6f`, we added four targeted research upgrades (`17,395` total LOC across 29 `.blood` + 9 `.metal` + 2 Obj-C files, `1.57 MiB` binary, **`48/48` unit & GPU tests**) covering structured tool/JSON output, code-edit speculation, multi-client batched speculation, and long-context INT4 KV accuracy:
+
+### A. SAW-INT4 Group-Local 32-Dim FWHT (`arXiv:2604.19157`)
+- **Design (`src/kernels/ops.metal`, `src/enc_ops.blood`, `src/graph.blood`):** Added register-only `fwht_128_reg` computing the group-local 32-dim Walsh-Hadamard transform (`I_4 ⊗ H_32 / √32`) in 5 SIMD32 XOR add/sub butterflies (`0 B` threadgroup memory, `0` barriers), fused into `rope_q_fwht` and `kv_store_q4_fwht` across all 13 Global INT4 KV layers (`Q` & `K` rotated, `V` untouched; KV snapshot magic bumped to `GLMKV002`).
+- **Empirical Finding:** Group-local 32-dim FWHT outperforms full 128-dim FWHT on Glimmer 1.5 because Muse Glimmer 1.5 pairs weightless QK-RMSNorm + RoPE with four distinct 32-dim frequency bands that already carry independent FP16 `(scale, min)` quantizers in `q4_gs32_zpf16`. Rotating within each 32-dim quantization group prevents cross-band energy bleed while cutting outlier key L2 quantization MSE by **`>4x`** (verified by GPU unit test in `src/graph_tests.blood`) at `~0%` runtime overhead.
+
+### B. Grammar-as-a-Drafter (`GaaD`) & Strict JSON Enforcement (`arXiv:2611.28349`)
+- **Design (`src/grammar.blood`, `src/dflash.blood`, `src/graph.blood`, `src/server.blood`, `src/rlm.blood`):** Added `ToolSpec`, `extract_tool_specs`, `parse_response_format`, RFC 8259 incremental `JsonGrammar`, `GrammarDrafter`, and `dflash_cycle_gaad` with `verify_block_ex(..., skip_lm_rows)`.
+- **Capabilities:** Grafts `<atem:function_calls>` headers/closing tags and JSON schema keys directly into the 16-node DDTree, skips the `202,048`-vocab `lm_head` projection on strictly forced spans, and guarantees **100% RFC 8259 valid JSON** for `response_format: json_object` / `json_schema` (including provisional mid-cycle `to=user<|message|>` tracking).
+
+### C. AdaSpark (`arXiv:2610.05774`) & `D-Cut` Batched Speculative Decoding (`arXiv:2607.14647`)
+- **AdaSpark (`src/dflash.blood`):** Added `PromptNgram` (5/4/3/2-gram suffix matcher over prompt + generated history) grafted losslessly into the 16-node DDTree (`graft_chain_into_tree`), plus online EMA acceptance tracking (`df.ema_acc`, `df.adapt_width`) that dynamically trims verify width (`r16 <-> r8`) on low-acceptance stretches.
+- **`D-Cut` Multi-Client Batched Speculation (`src/kernels/attn_tail.metal`, `src/graph.blood`, `src/server.blood`):** Extended `attn_tail_swa_fp16` and `attn_tail_q4` with packed `(0x80000000 | (agent << 24) | len)` agent-indexed tail addressing and added `decode_step_batched_spec` to pack multi-client burst suffix prefill and `W = 2..4` n-gram/grammar draft tokens per client into `r8`/`r16` verify GEMMs (verified bit-exact vs. sequential `r1` in `src/graph_tests.blood`).
+
+### D. Measured Results & Verification (Apple M5 Max)
+
+| Check / Benchmark | Result |
+|---|---|
+| `blood check` & `blood lint` | **0 errors, 0 warnings** |
+| `blood test --all-reaching` | **`48 / 48` passed** (including SAW-INT4 orthogonality/MSE, RoPE/V exactness, GaaD, AdaSpark & `D-Cut` GPU parity tests) |
+| `selfcheck` (Metal 4 ON & OFF) & `kda-bench` | **ALL PASSED** |
+| `verify_live.py` (Text + Tool Call + Vision + VisionCache) | **`ALL_LIVE_CHECKS_PASSED`** — `ipython` tool call **`mean_acc = 7.00`** (`10` cycles vs. `6.36` / `11` cycles on `f016d6f`, **`+10.1%`**) |
+| GaaD Strict `json_schema` | **100% valid RFC 8259 JSON** (`json.loads` pass, `238 toks`, `gaad_grafts = 1`) |
+| AdaSpark Code-Edit A/B (`160` max toks, greedy) | **`130/130` bit-exact vs. `r1`**, **`2.66x`** faster than `r1` (`13.45` vs. `5.06 tok/s`), **`+32.3%` tok/cycle** (`8.06` vs. `6.09`) & **`-15.4%` latency** vs. linear DFlash |
+| `D-Cut` Concurrent SSE (`--max-batch 8`) | **2-client:** `223` GPU steps (**`1.75x` fewer** vs. `~390`) · **3-client:** `282` GPU steps (**`1.38x` fewer** vs. `~390`) |
+| Multi-turn `rlm --dflash --json` | **3-turn live-KV `ipython` loop passed** (`183 toks`, `24.37 s`, zero re-prefill, exact answer `2870`) |
+

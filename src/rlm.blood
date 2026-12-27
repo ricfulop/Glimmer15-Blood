@@ -222,8 +222,11 @@ priv fn run_rlm_single(g: Gpu, m: Model, tok: Tokenizer, cfg: RlmConfig, prompt_
     let turns: Vec<RlmTurnLog> = []
     let final_answer: str = ""
 
+    let rlm_tools: Vec<ToolSpec> = [ToolSpec { name: "ipython", params: ["code"] }]
+    let empty_keys: Vec<str> = []
     for turn in 0u32..cfg.max_turns {
         let parser = AssistantParser.new()
+        let gd = GrammarDrafter.new(tok, rlm_tools, false, empty_keys, true)
         let turn_toks: Vec<u32> = []
         let turn_comp: u64 = 0
         let kv_before_turn = gr.prefix_len
@@ -233,19 +236,24 @@ priv fn run_rlm_single(g: Gpu, m: Model, tok: Tokenizer, cfg: RlmConfig, prompt_
             let (am0, lg0) = gr.verify_block([cur_tok], dfs[0], !greedy, false)?
             gr.prefix_len = pos0 + 1
             dfs[0].ingest_ctx(1, pos0)?
+            dfs[0].ngram.push(cur_tok)
             let first_id = if greedy { am0[0] } else { sm.sample_at_pos(lg0, sp, pos0) }
             turn_comp += 1
             turn_toks.push(first_id)
-            let _d0 = parser.push_token(first_id, tok.token_bytes(first_id), c)
+            let fb0 = tok.token_bytes(first_id)
+            let _d0 = parser.push_token(first_id, fb0, c)
+            gd.push_token(first_id, fb0, c)
             if !is_eog(c, first_id) {
                 let anchor = first_id
                 while turn_comp.to_u32() < cfg.max_tokens {
                     let rem = cfg.max_tokens - turn_comp.to_u32()
-                    let cyc = dflash_cycle(mut gr, mut dfs[0], anchor, rem, sp, mut sm, false)?
+                    let cyc = dflash_cycle_gaad(mut gr, mut dfs[0], anchor, rem, sp, mut sm, false, mut gd, tok)?
                     let stop = for next_id in cyc.emitted {
                         turn_comp += 1
                         turn_toks.push(next_id)
-                        let _d = parser.push_token(next_id, tok.token_bytes(next_id), c)
+                        let nb = tok.token_bytes(next_id)
+                        let _d = parser.push_token(next_id, nb, c)
+                        gd.push_token(next_id, nb, c)
                         if is_eog(c, next_id) || turn_comp.to_u32() >= cfg.max_tokens { break true }
                     } else {
                         false

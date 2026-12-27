@@ -182,7 +182,9 @@ kernel void attn_tail_swa_fp16(
     const uint g = tg.x / chunks_per_kv;
     const uint h_sub = (tg.x % chunks_per_kv) * RQ;
     const uint a = tg.y;
-    const uint len = tail_len[a];
+    const uint raw_tl = tail_len[a];
+    const uint agent = (raw_tl & 0x80000000u) ? ((raw_tl >> 24) & 0x7Fu) : a;
+    const uint len = raw_tl & 0x00FFFFFFu;
     const uint row = a * FC_HEADS + g * R + h_sub;
     const ulong out_row = ulong(p.n_prefix_parts) * B * FC_HEADS + row;
     if (len == 0) {
@@ -193,7 +195,7 @@ kernel void attn_tail_swa_fp16(
     const uint t_start = (p.swa_win > 0 && len > p.swa_win) ? (len - p.swa_win) : 0u;
     threadgroup float o[ATTN_TAIL_SG * RQ * D];
     threadgroup float2 mz[ATTN_TAIL_SG * RQ];
-    const ulong base = ulong(a) * p.agent_stride + ulong(g) * p.tail_cap * D;
+    const ulong base = ulong(agent) * p.agent_stride + ulong(g) * p.tail_cap * D;
     attn_stream_fp16_ring<RQ, D, ATTN_TAIL_SG>(q + ulong(row) * D, k + base, v + base, t_start, len, p.tail_cap, p.scale, o, mz, tid, sg, lane);
     for (uint i = tid; i < RQ * D; i += ATTN_TAIL_SG * ATTN_TAIL_LANES) part_o[out_row * D + i] = o[i];
     if (tid < RQ) {
@@ -225,7 +227,9 @@ kernel void attn_tail_q4(
     const uint g = tg.x / chunks_per_kv;
     const uint h_sub = (tg.x % chunks_per_kv) * RQ;
     const uint a = tg.y;
-    const uint len = tail_len[a];
+    const uint raw_tl = tail_len[a];
+    const uint agent = (raw_tl & 0x80000000u) ? ((raw_tl >> 24) & 0x7Fu) : a;
+    const uint len = raw_tl & 0x00FFFFFFu;
     const uint row = a * FC_HEADS + g * R + h_sub;
     const ulong out_row = ulong(p.n_prefix_parts) * B * FC_HEADS + row;
     if (len == 0) {
@@ -235,7 +239,7 @@ kernel void attn_tail_q4(
     }
     threadgroup float o[ATTN_TAIL_SG * RQ * D];
     threadgroup float2 mz[ATTN_TAIL_SG * RQ];
-    const ulong base = ulong(a) * p.agent_stride + ulong(g) * p.tail_cap * TOK_BYTES;
+    const ulong base = ulong(agent) * p.agent_stride + ulong(g) * p.tail_cap * TOK_BYTES;
     attn_stream_q4<RQ, D, ATTN_TAIL_SG>(q + ulong(row) * D, k + base, v + base, len, p.scale, o, mz, tid, sg, lane);
     for (uint i = tid; i < RQ * D; i += ATTN_TAIL_SG * ATTN_TAIL_LANES) part_o[out_row * D + i] = o[i];
     if (tid < RQ) {

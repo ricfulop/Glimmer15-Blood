@@ -177,7 +177,7 @@ priv fn generate(model: str, file: str, n: u32, ignore_eos: bool, json: bool, sa
             if !json { out(dec.push(tok.token_bytes(anchor)))? }
             while generated.len().to_u32() < n {
                 let rem = n - generated.len().to_u32()
-                let cyc = dflash_cycle(mut gr, mut df, anchor, rem, sp, mut sm, ignore_eos)?
+                let cyc = dflash_cycle(mut gr, mut df, anchor, rem, sp, mut sm, ignore_eos, tok)?
                 cycles += 1
                 total_emitted += cyc.emitted.len()
                 sum_prop_ns += cyc.propose_ns

@@ -159,3 +159,348 @@ test "Paged Global INT4 KV allocates lazily up to 256K and preserves bit-exact p
         assert out_paged == out_ref
     }
 }
+
+priv fn f16_to_f32_test(bits: u16) -> f32 {
+    let s = ((bits.to_u32() >> 15) & 1u32) << 31
+    let e = (bits.to_u32() >> 10) & 31u32
+    let m = bits.to_u32() & 1023u32
+    if e == 0 {
+        if m == 0 { return std.f32.from_bits(s) }
+        let v = m.to_f32() * (1.0f32 / 16777216.0f32)
+        return if s != 0 { -v } else { v }
+    }
+    if e == 31 {
+        return std.f32.from_bits(s | 0x7F800000u32 | (m << 13))
+    }
+    std.f32.from_bits(s | ((e + 112u32) << 23) | (m << 13))
+}
+
+priv fn dequant_q4_128_test(raw: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(128u64, 0.0f32)
+    for grp in 0u64..4 {
+        let base = grp * 20
+        let d_bits = raw[base].to_u16() | (raw[base + 1].to_u16() << 8)
+        let m_bits = raw[base + 2].to_u16() | (raw[base + 3].to_u16() << 8)
+        let d = f16_to_f32_test(d_bits)
+        let m = f16_to_f32_test(m_bits)
+        for j in 0u64..16 {
+            let b = raw[base + 4 + j]
+            let lo = (b & 0x0Fu8).to_f32()
+            let hi = ((b >> 4) & 0x0Fu8).to_f32()
+            out[grp * 32 + j] = m + d * lo
+            out[grp * 32 + 16 + j] = m + d * hi
+        }
+    }
+    out
+}
+
+test "SAW-INT4 FWHT preserves Q.K inner product and cuts INT4 outlier quantization error" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let s = Shape { rows: 1, heads: 1, kv_heads: 1, head_dim: 128, chunk: PREFIX_CHUNK }
+        let ops = OpsPipes.open(g, s)?
+        let q_in = g.buffer(128 * 4)?
+        let q_rot = g.buffer(128 * 4)?
+        let q_fwht = g.buffer(128 * 4)?
+        let k_in = g.buffer(128 * 4)?
+        let v_in = g.buffer(128 * 4)?
+        let k_q4_raw = g.buffer(80)?
+        let v_q4_raw = g.buffer(80)?
+        let k_q4_fwht = g.buffer(80)?
+        let v_q4_fwht = g.buffer(80)?
+        let inv_freq = g.buffer(64 * 4)?
+        let pos = g.buffer(4)?
+        let row_base = g.buffer(4)?
+        defer {
+            for b in [q_in, q_rot, q_fwht, k_in, v_in, k_q4_raw, v_q4_raw, k_q4_fwht, v_q4_fwht, inv_freq, pos, row_base] {
+                b.release()
+            }
+        }
+
+        // Build 128-dim Q and outlier-spiked K (massive 45.0 spike in group 0 + subtle signal across all 128 dims).
+        let q_vec: Vec<f32> = []
+        let k_vec: Vec<f32> = []
+        let qb: Vec<u8> = []
+        let kb: Vec<u8> = []
+        let vb: Vec<u8> = []
+        for i in 0u64..128 {
+            let qv = (((i * 19 + 3) % 29).to_f32() - 14.0f32) * 0.08f32
+            let kv = (((i * 13 + 7) % 23).to_f32() - 11.0f32) * 0.07f32
+            if i == 5 { kv = 45.0f32 }
+            if i == 71 { kv = -38.0f32 }
+            q_vec.push(qv)
+            k_vec.push(kv)
+            qb.push_u32_le(qv.to_bits())
+            kb.push_u32_le(kv.to_bits())
+            vb.push_u32_le((qv * 0.5f32).to_bits())
+        }
+        q_in.write(0, qb)?
+        k_in.write(0, kb)?
+        v_in.write(0, vb)?
+        let fb: Vec<u8> = []
+        for i in 0u64..64 { fb.push_u32_le(std.f64.exp(-(2 * i).to_f64() / 128.0 * std.f64.ln(10000.0)).to_f32().to_bits()) }
+        inv_freq.write(0, fb)?
+        let pb: Vec<u8> = []
+        pb.push_u32_le(0u32) // pos=0 -> RoPE is identity, so we can check exact dot(q, k) directly!
+        pos.write(0, pb)?
+        row_base.write(0, pb)?
+
+        // Run both plain INT4 (unrotated) and SAW-INT4 (FWHT rotated) on the GPU.
+        let e = g.begin()?
+        ops.enc_rope_q(e, s, at(q_in, 0), at(q_rot, 0), at(inv_freq, 0), at(pos, 0), 1)?
+        ops.enc_rope_q_global(e, s, at(q_in, 0), at(q_fwht, 0), at(inv_freq, 0), at(pos, 0), 1)?
+        // Plain kv_store_q4 directly via raw pipeline for A/B comparison
+        e.pipe(ops.kv_store_q4)?
+        e.buf(0, k_in, 0)?
+        e.buf(1, v_in, 0)?
+        e.buf(2, k_q4_raw, 0)?
+        e.buf(3, v_q4_raw, 0)?
+        e.buf(4, inv_freq, 0)?
+        e.buf(5, pos, 0)?
+        e.buf(6, row_base, 0)?
+        e.params(7, [1u32, 1u32, 128u32, 80u32])?
+        e.dispatch([4u32, 1u32, 1u32], [32u32, 1u32, 1u32])?
+        // SAW-INT4 FWHT kv_store_q4
+        ops.enc_kv_store_q4(e, s, at(k_in, 0), at(v_in, 0), at(k_q4_fwht, 0), at(v_q4_fwht, 0), at(inv_freq, 0), at(pos, 0), at(row_base, 0), 1, 80)?
+        e.submit()?
+        let _span = e.wait()?
+
+        let qf_out = read_f32(q_fwht, 0, 128)?
+        let raw_bytes: Vec<u8> = Vec.filled(80u64, 0u8)
+        k_q4_raw.read(0, mut raw_bytes)?
+        let fwht_bytes: Vec<u8> = Vec.filled(80u64, 0u8)
+        k_q4_fwht.read(0, mut fwht_bytes)?
+
+        let k_raw_dq = dequant_q4_128_test(raw_bytes)
+        let k_fwht_dq = dequant_q4_128_test(fwht_bytes)
+
+        // Compare L2 quantization MSE ||k_dq - k_true||^2 (equals expected dot-product error variance
+        // across all 32 GQA query heads!) — 32-dim group-local FWHT cuts outlier MSE by >4x!
+        let k_fwht_exact: Vec<f32> = k_vec.clone()
+        for grp in 0u64..4 {
+            let g0 = grp * 32
+            let step: u64 = 1
+            while step < 32 {
+                let b: u64 = 0
+                while b < 32 {
+                    for j in 0u64..step {
+                        let u = k_fwht_exact[g0 + b + j]
+                        let v = k_fwht_exact[g0 + b + j + step]
+                        k_fwht_exact[g0 + b + j] = u + v
+                        k_fwht_exact[g0 + b + j + step] = u - v
+                    }
+                    b += step * 2
+                }
+                step *= 2
+            }
+        }
+        let inv_s32: f32 = 0.17677669529663689f32
+        let true_dot: f32 = 0.0f32
+        let exact_fwht_dot: f32 = 0.0f32
+        let mse_raw: f32 = 0.0f32
+        let mse_fwht: f32 = 0.0f32
+        for i in 0u64..128 {
+            let kf_ex = k_fwht_exact[i] * inv_s32
+            true_dot += q_vec[i] * k_vec[i]
+            exact_fwht_dot += qf_out[i] * kf_ex
+            let dr = k_raw_dq[i] - k_vec[i]
+            let df = k_fwht_dq[i] - kf_ex
+            mse_raw += dr * dr
+            mse_fwht += df * df
+        }
+        let ortho_err = if exact_fwht_dot > true_dot { exact_fwht_dot - true_dot } else { true_dot - exact_fwht_dot }
+        assert ortho_err < 1e-3f32
+        assert mse_fwht < mse_raw * 0.25f32
+    }
+}
+
+test "SAW-INT4 FWHT multi-row multi-head RoPE and V bit-exactness" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let n: u32 = 8
+        let heads: u32 = 32
+        let kv_heads: u32 = 2
+        let s = Shape { rows: 1, heads: heads, kv_heads: kv_heads, head_dim: 128, chunk: PREFIX_CHUNK }
+        let ops = OpsPipes.open(g, s)?
+        let cap: u32 = 16
+        let q_in = g.buffer((n * heads * 128 * 4).to_u64())?
+        let q_rot = g.buffer((n * heads * 128 * 4).to_u64())?
+        let q_fwht = g.buffer((n * heads * 128 * 4).to_u64())?
+        let k_in = g.buffer((n * kv_heads * 128 * 4).to_u64())?
+        let v_in = g.buffer((n * kv_heads * 128 * 4).to_u64())?
+        let k_q4_raw = g.buffer((kv_heads * cap * 80).to_u64())?
+        let v_q4_raw = g.buffer((kv_heads * cap * 80).to_u64())?
+        let k_q4_fwht = g.buffer((kv_heads * cap * 80).to_u64())?
+        let v_q4_fwht = g.buffer((kv_heads * cap * 80).to_u64())?
+        let inv_freq = g.buffer(64 * 4)?
+        let pos = g.buffer((n * 4).to_u64())?
+        let row_base = g.buffer((n * 4).to_u64())?
+        defer {
+            for b in [q_in, q_rot, q_fwht, k_in, v_in, k_q4_raw, v_q4_raw, k_q4_fwht, v_q4_fwht, inv_freq, pos, row_base] {
+                b.release()
+            }
+        }
+        let qb: Vec<u8> = []
+        for i in 0u64..(n * heads * 128).to_u64() {
+            let v = (((i * 19 + 5) % 31).to_f32() - 15.0f32) * 0.09f32
+            qb.push_u32_le(v.to_bits())
+        }
+        q_in.write(0, qb)?
+        let kb: Vec<u8> = []
+        let vb: Vec<u8> = []
+        for i in 0u64..(n * kv_heads * 128).to_u64() {
+            let kv = (((i * 13 + 7) % 29).to_f32() - 14.0f32) * 0.08f32
+            let vv = (((i * 11 + 3) % 23).to_f32() - 11.0f32) * 0.07f32
+            kb.push_u32_le(kv.to_bits())
+            vb.push_u32_le(vv.to_bits())
+        }
+        k_in.write(0, kb)?
+        v_in.write(0, vb)?
+        let fb: Vec<u8> = []
+        for i in 0u64..64 { fb.push_u32_le(std.f64.exp(-(2 * i).to_f64() / 128.0 * std.f64.ln(10000000.0)).to_f32().to_bits()) }
+        inv_freq.write(0, fb)?
+        let pb: Vec<u8> = []
+        let rb: Vec<u8> = []
+        let ps: Vec<u32> = [0u32, 1, 7, 13, 511, 512, 513, 669]
+        for r in 0u32..n {
+            pb.push_u32_le(ps[r.to_u64()])
+            rb.push_u32_le((r + 3) * 80)
+        }
+        pos.write(0, pb)?
+        row_base.write(0, rb)?
+
+        let e = g.begin()?
+        ops.enc_rope_q(e, s, at(q_in, 0), at(q_rot, 0), at(inv_freq, 0), at(pos, 0), n)?
+        ops.enc_rope_q_global(e, s, at(q_in, 0), at(q_fwht, 0), at(inv_freq, 0), at(pos, 0), n)?
+        e.pipe(ops.kv_store_q4)?
+        e.buf(0, k_in, 0)?
+        e.buf(1, v_in, 0)?
+        e.buf(2, k_q4_raw, 0)?
+        e.buf(3, v_q4_raw, 0)?
+        e.buf(4, inv_freq, 0)?
+        e.buf(5, pos, 0)?
+        e.buf(6, row_base, 0)?
+        e.params(7, [n, kv_heads, 128u32, cap * 80])?
+        e.dispatch([kv_heads * 4, n, 1u32], [32u32, 1u32, 1u32])?
+        ops.enc_kv_store_q4(e, s, at(k_in, 0), at(v_in, 0), at(k_q4_fwht, 0), at(v_q4_fwht, 0), at(inv_freq, 0), at(pos, 0), at(row_base, 0), n, cap * 80)?
+        e.submit()?
+        let _span = e.wait()?
+
+        let qr_out = read_f32(q_rot, 0, (n * heads * 128).to_u64())?
+        let qf_out = read_f32(q_fwht, 0, (n * heads * 128).to_u64())?
+        let vr: Vec<u8> = Vec.filled((kv_heads * cap * 80).to_u64(), 0u8)
+        let vf: Vec<u8> = Vec.filled((kv_heads * cap * 80).to_u64(), 0u8)
+        v_q4_raw.read(0, mut vr)?
+        v_q4_fwht.read(0, mut vf)?
+        // V must be 100% bit-exact between kv_store_q4 and kv_store_q4_fwht!
+        assert vr == vf
+
+        let kr: Vec<u8> = Vec.filled((kv_heads * cap * 80).to_u64(), 0u8)
+        let kf: Vec<u8> = Vec.filled((kv_heads * cap * 80).to_u64(), 0u8)
+        k_q4_raw.read(0, mut kr)?
+        k_q4_fwht.read(0, mut kf)?
+        let max_q_err: f32 = 0.0f32
+        let sum_sq_raw: f64 = 0.0
+        let sum_sq_fwht: f64 = 0.0
+        for r in 0u64..n.to_u64() {
+            let slot = r + 3
+            for h in 0u64..heads.to_u64() {
+                let q_off = (r * heads.to_u64() + h) * 128
+                // Exact CPU group-local 32-dim FWHT(qr_out) to verify rope_q_fwht to 1e-4!
+                let ref_f: Vec<f32> = qr_out[q_off..q_off + 128].to_vec()
+                for grp in 0u64..4 {
+                    let g0 = grp * 32
+                    let step: u64 = 1
+                    while step < 32 {
+                        let b: u64 = 0
+                        while b < 32 {
+                            for j in 0u64..step {
+                                let u = ref_f[g0 + b + j]
+                                let v = ref_f[g0 + b + j + step]
+                                ref_f[g0 + b + j] = u + v
+                                ref_f[g0 + b + j + step] = u - v
+                            }
+                            b += step * 2
+                        }
+                        step *= 2
+                    }
+                }
+                let inv_s: f32 = 0.17677669529663689f32
+                for d in 0u64..128 {
+                    let diff = ref_f[d] * inv_s - qf_out[q_off + d]
+                    let ad = if diff < 0.0f32 { -diff } else { diff }
+                    if ad > max_q_err { max_q_err = ad }
+                }
+
+                let kv_g = h / 16
+                let k_off = (kv_g * cap.to_u64() + slot) * 80
+                let k_raw_dq = dequant_q4_128_test(kr[k_off..k_off + 80])
+                let k_fwht_dq = dequant_q4_128_test(kf[k_off..k_off + 80])
+                let dr: f32 = 0.0f32
+                let df: f32 = 0.0f32
+                for d in 0u64..128 {
+                    dr += qr_out[q_off + d] * k_raw_dq[d]
+                    df += qf_out[q_off + d] * k_fwht_dq[d]
+                }
+                let dd = (dr - df).to_f64()
+                sum_sq_raw += dd * dd
+                sum_sq_fwht += 1.0
+            }
+        }
+        assert max_q_err < 1e-4f32
+        let rms_diff = std.f64.sqrt(sum_sq_raw / sum_sq_fwht)
+        assert rms_diff < 1.0
+    }
+}
+
+test "D-Cut decode_step_batched_spec packs 2 clients x 4 tokens bit-exact vs sequential r1" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM_SYNTH)?
+        let base = synth_ids()
+        let prefix = base[0..16]
+        let suf0: Vec<u32> = [20u32, 21, 22, 23]
+        let suf1: Vec<u32> = [30u32, 31, 32, 33]
+
+        // Reference sequential decode for client 0 and client 1 independently.
+        let gr_r0 = Graph.open(g, m, 64, 16, 1)?
+        defer gr_r0.release()
+        gr_r0.prefill(prefix)?
+        let ref0: Vec<u32> = []
+        for j in 0u32..4 {
+            let t = gr_r0.decode_step([suf0[j.to_u64()]], [16u32 + j], [j + 1], 1)?
+            ref0.push(t[0])
+        }
+        // Step 5 for client 0 after suffix
+        let ref0_next = gr_r0.decode_step([ref0[3]], [20u32], [5u32], 1)?
+
+        let gr_r1 = Graph.open(g, m, 64, 16, 1)?
+        defer gr_r1.release()
+        gr_r1.prefill(prefix)?
+        let ref1: Vec<u32> = []
+        for j in 0u32..4 {
+            let t = gr_r1.decode_step([suf1[j.to_u64()]], [16u32 + j], [j + 1], 1)?
+            ref1.push(t[0])
+        }
+        let ref1_next = gr_r1.decode_step([ref1[3]], [20u32], [5u32], 1)?
+
+        // D-Cut batched spec: 2 clients x 4 tokens = 8 rows in ONE single GPU dispatch!
+        let gr_b = Graph.open(g, m, 64, 16, 8)?
+        defer gr_b.release()
+        gr_b.prefill(prefix)?
+        let b_toks: Vec<u32> = [suf0[0], suf0[1], suf0[2], suf0[3], suf1[0], suf1[1], suf1[2], suf1[3]]
+        let b_pos: Vec<u32> = [16u32, 17, 18, 19, 16, 17, 18, 19]
+        let b_ags: Vec<u32> = [0u32, 0, 0, 0, 1, 1, 1, 1]
+        let b_tls: Vec<u32> = [1u32, 2, 3, 4, 1, 2, 3, 4]
+        let b_out = gr_b.decode_step_batched_spec(b_toks, b_pos, b_ags, b_tls)?
+        assert b_out.len() == 8
+        for j in 0u64..4 {
+            assert b_out[j] == ref0[j]
+            assert b_out[4 + j] == ref1[j]
+        }
+        // Follow-up step (2 clients x 1 token with 6 idle padding rows) must also match bit-exact!
+        let b_next = gr_b.decode_step_batched_spec([b_out[3], b_out[7]], [20u32, 20u32], [0u32, 1u32], [5u32, 5u32])?
+        assert b_next[0] == ref0_next[0]
+        assert b_next[1] == ref1_next[0]
+    }
+}

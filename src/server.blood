@@ -10,6 +10,8 @@ pub struct ServeConfig {
     pub mmproj_path: str
     pub dflash_path: str
     pub dflash_draft: u32
+    pub dflash_tree: u32
+    pub spec_mode: SpecMode
     pub model_name: str
     pub host: str
     pub port: u16
@@ -792,6 +794,7 @@ pub fn serve(cfg: ServeConfig) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sy
     let dfs: Vec<DFlash> = []
     if use_df {
         let df = DFlash.open(g, cfg.dflash_path, m.config, cfg.dflash_draft)?
+        df.tree_budget = cfg.dflash_tree
         dfs.push(df)
     }
 
@@ -804,12 +807,12 @@ pub fn serve(cfg: ServeConfig) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sy
     }
     defer std.sys.Net.close_quiet(move listener)
 
-    let sm = Sampler.from_os()
+    let sm = Sampler.from_os_with_mode(cfg.spec_mode)
     let pc = PrefixCache.new(cfg.prefix_cache_slots, cfg.prefix_cache_dir)
     let vc = VisionCache.new(16)
     let df_kv = if use_df { dfs[0].kv_bytes() } else { 0u64 }
-    let df_desc = if use_df { "${cfg.dflash_path} (n_draft=${dfs[0].n_draft})" } else { "disabled" }
-    std.sys.Stdio.eprintln("glimmer-blood server listening on http://${cfg.host}:${cfg.port} | model=${cfg.model_name} | max_prefix=${cfg.max_prefix} | max_tail=${cfg.max_tail} | max_batch=$max_batch | kv=${(gr.kv_bytes() + df_kv) / 1048576} MiB | gpu_alloc=${g.info(2) / 1048576} MiB | lru_slots=${cfg.prefix_cache_slots} | dflash=$df_desc | mmproj=${if cfg.mmproj_path.is_empty() { "disabled" } else { cfg.mmproj_path }}")
+    let df_desc = if use_df { "${cfg.dflash_path} (n_draft=${dfs[0].n_draft}, tree=${dfs[0].tree_budget}, spec=${cfg.spec_mode.name()})" } else { "disabled" }
+    std.sys.Stdio.eprintln("glimmer-blood server listening on http://${cfg.host}:${cfg.port} | model=${cfg.model_name} | metal4_nax=${g.has_metal4_nax()} | max_prefix=${cfg.max_prefix} | max_tail=${cfg.max_tail} | max_batch=$max_batch | kv=${(gr.kv_bytes() + df_kv) / 1048576} MiB | gpu_alloc=${g.info(2) / 1048576} MiB | lru_slots=${cfg.prefix_cache_slots} | dflash=$df_desc | mmproj=${if cfg.mmproj_path.is_empty() { "disabled" } else { cfg.mmproj_path }}")
 
     let q_fds: Vec<std.os.Fd> = []
     defer close_all_fds(move q_fds)
@@ -936,6 +939,7 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
 
     let c = gr.config
     let df_cycles: u64 = 0
+    sm.base_seed = sm.next_u64()
     if use_df {
         let greedy = sp.temperature <= 0.0f32 || sp.top_k == 1
         let track_active = !pc.active_tokens.is_empty() && pc.active_tokens.len().to_u32() == gr.prefix_len
@@ -945,7 +949,7 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
         dfs[0].ingest_ctx(1, pos0)?
         if track_active { pc.active_tokens.push(cur_tok) }
 
-        let first_id = if greedy { am0[0] } else { sm.sample(lg0, sp) }
+        let first_id = if greedy { am0[0] } else { sm.sample_at_pos(lg0, sp, pos0) }
         if max_tokens > 0 {
             comp_toks += 1
             let delta0 = parser.push_token(first_id, tok.token_bytes(first_id), c)
@@ -987,7 +991,7 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
                 ids[0]
             } else {
                 let logits = gr.decode_logits_one(cur, gr.prefix_len + step, step + 1)?
-                sm.sample(logits, sp)
+                sm.sample_at_pos(logits, sp, gr.prefix_len + step)
             }
             comp_toks += 1
             let delta = parser.push_token(next_id, tok.token_bytes(next_id), c)

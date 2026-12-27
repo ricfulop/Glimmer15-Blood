@@ -1,13 +1,15 @@
 # Glimmer15-Blood
 
-**A `1.4 MB` native Blood + Apple Metal inference engine for Muse Glimmer 1.5 30B (multimodal ViT-G/14 + DFlash-2 speculative decoding + 256K paged INT4 KV + 8-client continuous batching + native RLM agent) on Apple Silicon.**
+**A `1.5 MB` native Blood + Apple Metal 4 inference engine for Muse Glimmer 1.5 30B (Metal 4 Neural Accelerators + 16-node DDTree/Zero-Entropy DFlash-2 + multimodal ViT-G/14 + 256K paged INT4 KV + 8-client continuous batching + native RLM agent) on Apple Silicon.**
 
 - **Self-Contained GGUF Bundle & Model Card on Hugging Face:** [`ric-fulop/MIT-CBA-Glimmer15-Blood`](https://huggingface.co/ric-fulop/MIT-CBA-Glimmer15-Blood)
-- **`1.64x` faster streaming decode:** **`50.6 tok/s`** pure decode (`48.1 tok/s` end-to-end) vs. stock `muse-inference`'s `30.9 tok/s` (`27.7–29.4 tok/s` e2e) — with **`128/128` bit-exact** greedy speculative parity.
+- **`1.64x` faster streaming decode & up to `1.76x` over baseline DFlash-2:** **`50.6 tok/s`** pure decode (`48.1 tok/s` end-to-end) vs. stock `muse-inference`'s `30.9 tok/s` (`27.7–29.4 tok/s` e2e), plus **`+25.5%` to `+55.1%`** faster greedy decode (`26.07 tok/s` vs. `16.81 tok/s` linear-7, **`128/128` bit-exact**) and **`1.76x`** faster stochastic `T=0.7` decode (`28.07 tok/s` vs. `15.92 tok/s`) via 16-node DDTree + Zero-Entropy (`ZE`/`MZE`) speculative decoding.
+- **`2.50x` faster 1K prefill & `1.27x` faster ViT-G/14 vision on M5+ (Metal 4 Neural Accelerators, `BaseRT-M5` / arXiv:2607.19438):** Auto-detected on `MTLGPUFamilyApple10` (M5 & forward-compatible M6/Apple11+, with automatic Metal 3.2 fallback on M1–M4 or `GLIMMER_DISABLE_METAL4=1`). SLC-striped dequant-once + `mpp::tensor_ops::matmul2d` boosts 1K prefill **`67.6 -> 169.4 tok/s`** (`18.67 s -> 7.45 s`), M=512 prefill GEMMs **`3.59x–3.71x`** (`10.92–12.86 TFLOP/s`), and ViT-G/14 vision encoding **`2813 -> 2215 ms`** (`0 B` persistent VRAM).
 - **`62x` faster cold server boot:** **`0.34 s`** (`0.94 s` cold filesystem cache) vs. stock's `21.1 s` via zero-copy `newBufferWithBytesNoCopy` unified-memory GGUF mapping.
 - **`-4.8 GB` (`-24%`) lower memory & runs on 16 GB Macs:** **`11.88 GiB`** steady-state on **16 GB Macs** (where stock `muse-inference` OOMs) and **`14.13 GiB`** full server on **32 GB / 64 GB / 128 GB Macs** (vs. stock's `19.94 GB` RSS) — with **full 50-layer ViT-G/14 vision (`0 B` persistent decode VRAM)**, **SHA-256 `VisionCache` (`0.000 ms` repeat turns)**, **256K lazily paged Global INT4 KV (`114.5 MiB` idle at boot)**, **8-slot disk prefix LRU (`0 B` extra VRAM)**, **8-client continuous batching**, and a **native Blood RLM agent**.
-- **Zero Python / PyTorch / ExecuTorch runtime dependencies:** Single `1.4 MB` macOS `arm64` binary ([`bin/blood_cpp`](bin/blood_cpp)) compiled from `13,838` lines (`9,775` Blood + `3,754` Metal + `309` Obj-C FFI).
-- **Metal KDA Kernel Optimizations (arXiv:2612.38337):** Native Blood GPU contract runner (`./bin/blood_cpp kda-bench`), **`34x–60x`** faster 2-stage parallel exact `dflash_topk16`, **`~3.1x`** faster Flash-SplitK `dflash_attn_swa`, **`2.24x–2.74x`** faster FP16-MMA `mul_mm_dec_r16h` DFlash-2 drafter GEMMs, and fused `post_norm_add_rms_norm` (-104 dispatches/pass) — delivering **`1.82x–2.01x` faster DFlash-2 proposals** and **`+13.6%` to `+24.4%` higher end-to-end DFlash-2 decode throughput** in paired A-B-B-A benchmarks with **`128/128` exact parity** and **`38/38` unit tests**.
+- **Zero Python / PyTorch / ExecuTorch runtime dependencies:** Single `1.5 MB` macOS `arm64` binary ([`bin/blood_cpp`](bin/blood_cpp)) compiled from `15,404` lines (`10,864` Blood + `4,194` Metal + `346` Obj-C FFI).
+- **16-Node DDTree/PRESTO + Zero-Entropy Verification (arXiv:2604.12989, 2607.22634, 2612.25280):** Runs on **every Apple Silicon Mac (M1–M6)**. Replaces linear-7 drafting with a confidence-adaptive 16-node draft tree, bitmask tree-attention verify kernels (`attn_verify_tree_swa_fp16` / `attn_verify_tree_q4`), single-command-buffer GPU KV/tap compaction, and Zero-Entropy (`--spec-mode ze` lossless / `mze` max-efficiency) verification — raising mean accepted tokens/cycle from `5.08–6.68` to **`10.58`**.
+- **Metal KDA Kernel Optimizations (arXiv:2612.38337):** Native Blood GPU contract runner (`./bin/blood_cpp kda-bench`), **`34x–60x`** faster 2-stage parallel exact `dflash_topk16`, **`~3.1x`** faster Flash-SplitK `dflash_attn_swa`, **`2.24x–2.74x`** faster FP16-MMA `mul_mm_dec_r16h` DFlash-2 drafter GEMMs, and fused `post_norm_add_rms_norm` (-104 dispatches/pass) — verified with **`128/128` exact parity** and **`41/41` unit tests**.
 
 ---
 
@@ -17,7 +19,7 @@ Measured on **Apple M5 Max (128 GB Unified Memory)** against the official `muse-
 
 | Metric | Stock `muse-inference` (`model.pte` 8da4w) | `Glimmer15-Blood` (`UD-Q2_K_XL` + DFlash-2) | Improvement vs. Stock |
 |---|---:|---:|---|
-| **Binary / Runtime Footprint** | Python + PyTorch + ExecuTorch + Helion | **`1.45 MB`** single native binary (`blood_cpp`) | Zero runtime dependencies |
+| **Binary / Runtime Footprint** | Python + PyTorch + ExecuTorch + Helion | **`1.5 MB`** single native binary (`blood_cpp`) | Zero runtime dependencies |
 | **Cold Server Boot** (`--mmproj --dflash --max-batch 8`) | `21.1 s` | **`0.34 s`** (`0.94 s` cold FS cache) | **`62x` faster** (`22x` cold FS) |
 | **Steady-State Memory** (Full server: LLM + DFlash-2 + KV + 8-batch) | `19.94 GB` RSS | **`14.13 GiB`** (`11.88 GiB` 16 GB profile) | **`-4.8 GB` (`-24%`)** |
 | **256K-Cap Idle Boot KV Memory** (Paged Global INT4) | Static upfront allocation | **`114.5 MiB`** KV (`12.17 GB` total GPU alloc) | **`>1.1 GB` saved** at 256K cap |
@@ -32,6 +34,25 @@ Measured on **Apple M5 Max (128 GB Unified Memory)** against the official `muse-
 | **Native RLM Agent + Parallel Tree Search** (`blood_cpp rlm`) | External Python harness | Live-KV `ipython` loop (`0 ms` re-prefill) + 4–8 parallel branches | **New capability** |
 
 > **Quantization Note:** Stock `muse-inference` uses Meta's `17.9 GB` `model.pte` (`8da4w`), while the default bundle on Hugging Face ships Unsloth's `12.44 GB` `Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf` paired with Meta's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`1.88 GB`) and `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`1.66 GB`). `blood_cpp` natively compiles and verifies **all 15 GGML quantization formats** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`), so 32 GB+ Mac users can drop in any 4-bit checkpoint (such as `UD-Q4_K_XL` or `INT4-Q4_K`) via `--model` with zero recompilation.
+
+### Metal 4 Neural Accelerators + 16-Node DDTree + Zero-Entropy (`ZE`/`MZE`) Benchmarks
+
+Measured back-to-back on **Apple M5 Max** (30B `UD-Q2_K_XL` + DFlash-2 `Q4_K` + ViT-G/14) against the prior KDA Metal 3.2 baseline (`c317937`):
+
+| Benchmark | Prior Baseline (`c317937` Metal 3.2 + DF7) | New (Metal 4 NAX + DDTree-16 + ZE/MZE) | Speedup / Parity |
+|---|---:|---:|---|
+| **Prefill GEMM `M=512` (`blk0.attn_q` Q4_K)** | `8.05 ms` (`3.47 TFLOP/s`) | **`2.17 ms` (`12.86 TFLOP/s`)** | **`3.71x`** (`rel_err = 3.04e-4`) |
+| **Prefill GEMM `M=512` (`blk0.ffn_down` IQ3_S)** | `44.74 ms` (`3.04 TFLOP/s`) | **`12.47 ms` (`10.92 TFLOP/s`)** | **`3.59x`** (`rel_err = 2.74e-4`) |
+| **End-to-End 1K Prefill (`1,262` tokens)** | `18.67 s` (`67.6 tok/s`) | **`7.45 s` (`169.4 tok/s`)** | **`2.50x`** (bit-deterministic `0.000e+00`) |
+| **ViT-G/14 Vision Encode (`560x560` -> `400` toks)** | `2,813.1 ms` | **`2,214.8 ms`** | **`1.27x`** (`-598 ms`, `0 B` leak) |
+| **Greedy Decode — General Prompt (`128` tok)** | `18.31 tok/s` (`mean_acc = 6.68`) | **`22.97 tok/s` (`mean_acc = 10.58`)** | **`+25.5%`** vs. DF7 (**`3.52x`** vs. `r1`), **`128/128` exact** |
+| **Greedy Decode — Code Prompt (`128` tok)** | `16.81 tok/s` (`mean_acc = 5.77`) | **`26.07 tok/s` (`mean_acc = 10.58`)** | **`+55.1%`** vs. DF7 (**`3.79x`** vs. `r1`), **`128/128` exact** |
+| **Stochastic `T=0.7` — Code Prompt (`128` tok)** | `15.92 tok/s` (`std`, `mean_acc = 5.08`) | **`28.07 tok/s` (`mze`, `mean_acc = 10.58`)** | **`1.76x`** vs. `std` DF7 (**`4.07x`** vs. `r1`) |
+
+New CLI flags supported in `generate`, `serve`, and `rlm`:
+- `--dflash-tree 16` (default `16`, `0` for linear chain) and `--dflash-draft 15` (auto-defaults to `15` when `tree > 8`, `7` otherwise).
+- `--spec-mode ze|mze|std` (default `ze` — lossless Zero-Entropy verification; `mze` maximizes stochastic acceptance; `std` classic rejection sampling).
+- `GLIMMER_DISABLE_METAL4=1` forces Metal 3.2 fallback for A/B testing (M1–M4 Macs auto-select Metal 3.2; M5/M6+ auto-enable Metal 4 NAX).
 
 ---
 
@@ -111,7 +132,7 @@ python3 ~/models/glimmer15-blood/scripts/verify_live.py http://127.0.0.1:8000
 
 ## All 10 Ported Blood + Metal Components & Their Benefits
 
-Every subsystem of `muse-inference` was re-engineered in Blood (`9,775` lines across 28 `.blood` files), Metal (`3,754` lines across 9 `.metal` shaders), and Objective-C FFI (`309` lines), then tuned with a native Metal KDA judge ([`src/kda_bench.blood`](src/kda_bench.blood), [`docs/metal-kda-skill.md`](docs/metal-kda-skill.md)). See [`REPORT.md`](REPORT.md) for the complete architectural, KDA kernel, and benchmark report.
+Every subsystem of `muse-inference` was re-engineered in Blood (`10,864` lines across 28 `.blood` files), Metal (`4,194` lines across 9 `.metal` shaders), and Objective-C FFI (`346` lines), then tuned with a native Metal KDA judge ([`src/kda_bench.blood`](src/kda_bench.blood), [`docs/metal-kda-skill.md`](docs/metal-kda-skill.md)), Metal 4 Neural Accelerator kernels, and 16-node DDTree/Zero-Entropy speculative decoding. See [`REPORT.md`](REPORT.md) for the complete architectural, KDA kernel, and benchmark report.
 
 | # | Component Ported to Blood + Metal | Core Engineering Change | Concrete Benefit on 16 GB & 32 GB Macs |
 |---|---|---|---|

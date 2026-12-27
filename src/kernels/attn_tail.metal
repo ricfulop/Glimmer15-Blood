@@ -684,9 +684,294 @@ ATTN_TAIL_Q4(16, 4, 128)
 ATTN_PREFILL_SWA(4, 128)
 #undef ATTN_PREFILL_SWA
 
+// Tree-masked verification attention over SWA FP16 ring buffer (DDTree/PRESTO, n <= 16 nodes).
+// Node i sits at temporary ring slot (p.pos0 + i) % p.prefix_cap and attends to:
+//   1) Prefix [t_start .. p.pos0) where t_start = max(0, p.pos0 + depth[i] + 1 - p.swa_win)
+//   2) Tree nodes j in 0..n with ((anc_mask[i] >> j) & 1u) != 0u (at slot (p.pos0 + j) % p.prefix_cap).
+// Grid: (kv_heads * (R / RQ), n, 1), threads: 128 (4 SGs).
+template <uint RQ, uint D>
+[[max_total_threads_per_threadgroup(ATTN_TAIL_SG * ATTN_TAIL_LANES)]]
+kernel void attn_verify_tree_swa_fp16(
+    const device float *q [[buffer(0)]],
+    const device half *k [[buffer(1)]],
+    const device half *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant AttnParams &p [[buffer(4)]],
+    constant uint *tree_meta [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint SG = ATTN_TAIL_SG;
+    constexpr uint W = D / ATTN_TAIL_LANES;
+    const uint n = tree_meta[0];
+    const uint qi = tg.y;
+    if (qi >= n) return;
+    const uint depth_i = tree_meta[1u + qi];
+    const uint mask_i = tree_meta[17u + qi];
+
+    const uint R = FC_HEADS / FC_KV_HEADS;
+    const uint chunks_per_kv = R / RQ;
+    const uint g = tg.x / chunks_per_kv;
+    const uint h_sub = (tg.x % chunks_per_kv) * RQ;
+    const ulong kv_base = ulong(g) * p.prefix_cap * D;
+    k += kv_base;
+    v += kv_base;
+
+    const ulong row = ulong(qi) * FC_HEADS + g * R + h_sub;
+    const device float *qp_ptr = q + row * D;
+    const uint q_abs = p.pos0 + depth_i;
+    const uint t_start = (p.swa_win > 0 && q_abs + 1u > p.swa_win) ? (q_abs + 1u - p.swa_win) : 0u;
+
+    float qr[RQ][W], acc[RQ][W], m[RQ], z[RQ];
+    for (uint r = 0; r < RQ; r++) {
+        m[r] = -FLT_MAX;
+        z[r] = 0.0f;
+        for (uint j = 0; j < W; j++) {
+            qr[r][j] = qp_ptr[r * D + lane + j * ATTN_TAIL_LANES] * p.scale;
+            acc[r][j] = 0.0f;
+        }
+    }
+    // 1. Shared prefix [t_start .. p.pos0) split across 4 SGs.
+    for (uint t = t_start + sg; t < p.pos0; t += SG) {
+        const uint slot = t % p.prefix_cap;
+        float kk[W], vv[W];
+        for (uint j = 0; j < W; j++) {
+            kk[j] = float(k[ulong(slot) * D + lane + j * ATTN_TAIL_LANES]);
+            vv[j] = float(v[ulong(slot) * D + lane + j * ATTN_TAIL_LANES]);
+        }
+        for (uint r = 0; r < RQ; r++) {
+            float s = 0.0f;
+            for (uint j = 0; j < W; j++) s += qr[r][j] * kk[j];
+            s = simd_sum(s);
+            if (s > m[r]) {
+                const float f = z[r] > 0.0f ? precise::exp(m[r] - s) : 0.0f;
+                z[r] *= f;
+                for (uint j = 0; j < W; j++) acc[r][j] *= f;
+                m[r] = s;
+            }
+            const float w = precise::exp(s - m[r]);
+            z[r] += w;
+            for (uint j = 0; j < W; j++) acc[r][j] += w * vv[j];
+        }
+    }
+    // 2. Masked draft tree slots j in 0..n where anc_mask[qi] has bit j set.
+    for (uint j = sg; j < n; j += SG) {
+        if (((mask_i >> j) & 1u) == 0u) continue;
+        const uint dj = tree_meta[1u + j];
+        if (p.pos0 + dj < t_start) continue;
+        const uint slot = (p.pos0 + j) % p.prefix_cap;
+        float kk[W], vv[W];
+        for (uint u = 0; u < W; u++) {
+            kk[u] = float(k[ulong(slot) * D + lane + u * ATTN_TAIL_LANES]);
+            vv[u] = float(v[ulong(slot) * D + lane + u * ATTN_TAIL_LANES]);
+        }
+        for (uint r = 0; r < RQ; r++) {
+            float s = 0.0f;
+            for (uint u = 0; u < W; u++) s += qr[r][u] * kk[u];
+            s = simd_sum(s);
+            if (s > m[r]) {
+                const float f = z[r] > 0.0f ? precise::exp(m[r] - s) : 0.0f;
+                z[r] *= f;
+                for (uint u = 0; u < W; u++) acc[r][u] *= f;
+                m[r] = s;
+            }
+            const float w = precise::exp(s - m[r]);
+            z[r] += w;
+            for (uint u = 0; u < W; u++) acc[r][u] += w * vv[u];
+        }
+    }
+
+    threadgroup float o[SG * RQ * D];
+    threadgroup float2 mz[SG * RQ];
+    for (uint r = 0; r < RQ; r++) {
+        for (uint j = 0; j < W; j++) o[(sg * RQ + r) * D + lane + j * ATTN_TAIL_LANES] = acc[r][j];
+        if (lane == 0) mz[sg * RQ + r] = float2(m[r], z[r]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint STEP = SG * ATTN_TAIL_LANES;
+    for (uint i = tid; i < RQ * D; i += STEP) {
+        const uint r = i / D;
+        float top = -FLT_MAX;
+        for (uint s = 0; s < SG; s++) {
+            const float2 x = mz[s * RQ + r];
+            if (x.y > 0.0f) top = max(top, x.x);
+        }
+        float x = 0.0f, zz = 0.0f;
+        for (uint s = 0; s < SG; s++) {
+            const float2 y = mz[s * RQ + r];
+            if (y.y > 0.0f) {
+                const float f = precise::exp(y.x - top);
+                x += f * o[s * RQ * D + i];
+                zz += f * y.y;
+            }
+        }
+        out[row * D + i] = zz > 0.0f ? (x / zz) : 0.0f;
+    }
+}
+
+// Tree-masked verification attention over Global INT4 (q4_gs32_zpf16) KV cache (DDTree/PRESTO, n <= 16).
+// Grid: (kv_heads * (R / RQ), n, 1), threads: 128 (4 SGs).
+template <uint RQ, uint D>
+[[max_total_threads_per_threadgroup(ATTN_TAIL_SG * ATTN_TAIL_LANES)]]
+kernel void attn_verify_tree_q4(
+    const device float *q [[buffer(0)]],
+    const device uchar *k [[buffer(1)]],
+    const device uchar *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant AttnParams &p [[buffer(4)]],
+    constant uint *tree_meta [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint SG = ATTN_TAIL_SG;
+    constexpr uint W = D / ATTN_TAIL_LANES;
+    constexpr uint TOK_BYTES = (D / 32) * KV_Q4_BLK_BYTES;
+    const uint n = tree_meta[0];
+    const uint qi = tg.y;
+    if (qi >= n) return;
+    const uint mask_i = tree_meta[17u + qi];
+
+    const uint R = FC_HEADS / FC_KV_HEADS;
+    const uint chunks_per_kv = R / RQ;
+    const uint g = tg.x / chunks_per_kv;
+    const uint h_sub = (tg.x % chunks_per_kv) * RQ;
+    const ulong kv_base = ulong(g) * p.prefix_cap * TOK_BYTES;
+    k += kv_base;
+    v += kv_base;
+
+    const ulong row = ulong(qi) * FC_HEADS + g * R + h_sub;
+    const device float *qp_ptr = q + row * D;
+
+    float qr[RQ][W], acc[RQ][W], m[RQ], z[RQ];
+    for (uint r = 0; r < RQ; r++) {
+        m[r] = -FLT_MAX;
+        z[r] = 0.0f;
+        for (uint j = 0; j < W; j++) {
+            qr[r][j] = qp_ptr[r * D + lane + j * ATTN_TAIL_LANES] * p.scale;
+            acc[r][j] = 0.0f;
+        }
+    }
+    // 1. Shared prefix [0 .. p.pos0) split across 4 SGs.
+    for (uint t = sg; t < p.pos0; t += SG) {
+        const device uchar *kt = k + ulong(t) * TOK_BYTES;
+        const device uchar *vt = v + ulong(t) * TOK_BYTES;
+        float kk[W], vv[W];
+        for (uint j = 0; j < W; j++) {
+            const device uchar *kb = kt + j * KV_Q4_BLK_BYTES;
+            const float kd = float(*(const device half *)(kb + 0));
+            const float km = float(*(const device half *)(kb + 2));
+            const uchar kqb = kb[4 + (lane & 15u)];
+            const uint kq = (lane < 16u) ? (kqb & 0xFu) : (kqb >> 4);
+            kk[j] = kd * float(kq) + km;
+
+            const device uchar *vb = vt + j * KV_Q4_BLK_BYTES;
+            const float vd = float(*(const device half *)(vb + 0));
+            const float vm = float(*(const device half *)(vb + 2));
+            const uchar vqb = vb[4 + (lane & 15u)];
+            const uint vq = (lane < 16u) ? (vqb & 0xFu) : (vqb >> 4);
+            vv[j] = vd * float(vq) + vm;
+        }
+        for (uint r = 0; r < RQ; r++) {
+            float s = 0.0f;
+            for (uint j = 0; j < W; j++) s += qr[r][j] * kk[j];
+            s = simd_sum(s);
+            if (s > m[r]) {
+                const float f = z[r] > 0.0f ? precise::exp(m[r] - s) : 0.0f;
+                z[r] *= f;
+                for (uint j = 0; j < W; j++) acc[r][j] *= f;
+                m[r] = s;
+            }
+            const float w = precise::exp(s - m[r]);
+            z[r] += w;
+            for (uint j = 0; j < W; j++) acc[r][j] += w * vv[j];
+        }
+    }
+    // 2. Masked draft tree slots j in 0..n where anc_mask[qi] has bit j set.
+    for (uint j = sg; j < n; j += SG) {
+        if (((mask_i >> j) & 1u) == 0u) continue;
+        const device uchar *kt = k + ulong(p.pos0 + j) * TOK_BYTES;
+        const device uchar *vt = v + ulong(p.pos0 + j) * TOK_BYTES;
+        float kk[W], vv[W];
+        for (uint u = 0; u < W; u++) {
+            const device uchar *kb = kt + u * KV_Q4_BLK_BYTES;
+            const float kd = float(*(const device half *)(kb + 0));
+            const float km = float(*(const device half *)(kb + 2));
+            const uchar kqb = kb[4 + (lane & 15u)];
+            const uint kq = (lane < 16u) ? (kqb & 0xFu) : (kqb >> 4);
+            kk[u] = kd * float(kq) + km;
+
+            const device uchar *vb = vt + u * KV_Q4_BLK_BYTES;
+            const float vd = float(*(const device half *)(vb + 0));
+            const float vm = float(*(const device half *)(vb + 2));
+            const uchar vqb = vb[4 + (lane & 15u)];
+            const uint vq = (lane < 16u) ? (vqb & 0xFu) : (vqb >> 4);
+            vv[u] = vd * float(vq) + vm;
+        }
+        for (uint r = 0; r < RQ; r++) {
+            float s = 0.0f;
+            for (uint u = 0; u < W; u++) s += qr[r][u] * kk[u];
+            s = simd_sum(s);
+            if (s > m[r]) {
+                const float f = z[r] > 0.0f ? precise::exp(m[r] - s) : 0.0f;
+                z[r] *= f;
+                for (uint u = 0; u < W; u++) acc[r][u] *= f;
+                m[r] = s;
+            }
+            const float w = precise::exp(s - m[r]);
+            z[r] += w;
+            for (uint u = 0; u < W; u++) acc[r][u] += w * vv[u];
+        }
+    }
+
+    threadgroup float o[SG * RQ * D];
+    threadgroup float2 mz[SG * RQ];
+    for (uint r = 0; r < RQ; r++) {
+        for (uint j = 0; j < W; j++) o[(sg * RQ + r) * D + lane + j * ATTN_TAIL_LANES] = acc[r][j];
+        if (lane == 0) mz[sg * RQ + r] = float2(m[r], z[r]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint STEP = SG * ATTN_TAIL_LANES;
+    for (uint i = tid; i < RQ * D; i += STEP) {
+        const uint r = i / D;
+        float top = -FLT_MAX;
+        for (uint s = 0; s < SG; s++) {
+            const float2 x = mz[s * RQ + r];
+            if (x.y > 0.0f) top = max(top, x.x);
+        }
+        float x = 0.0f, zz = 0.0f;
+        for (uint s = 0; s < SG; s++) {
+            const float2 y = mz[s * RQ + r];
+            if (y.y > 0.0f) {
+                const float f = precise::exp(y.x - top);
+                x += f * o[s * RQ * D + i];
+                zz += f * y.y;
+            }
+        }
+        out[row * D + i] = zz > 0.0f ? (x / zz) : 0.0f;
+    }
+}
+
 #define ATTN_PREFILL_Q4(RQ, D) \
     template [[host_name("attn_prefill_q4_rq" #RQ "_d" #D)]] \
     kernel void attn_prefill_q4<RQ, D>(const device float *, const device uchar *, const device uchar *, \
         device float *, constant AttnParams &, constant uint &, uint2, uint, uint, uint);
 ATTN_PREFILL_Q4(4, 128)
 #undef ATTN_PREFILL_Q4
+
+#define ATTN_VERIFY_TREE_SWA(RQ, D) \
+    template [[host_name("attn_verify_tree_swa_rq" #RQ "_d" #D)]] \
+    kernel void attn_verify_tree_swa_fp16<RQ, D>(const device float *, const device half *, const device half *, \
+        device float *, constant AttnParams &, constant uint *, uint2, uint, uint, uint);
+ATTN_VERIFY_TREE_SWA(4, 128)
+#undef ATTN_VERIFY_TREE_SWA
+
+#define ATTN_VERIFY_TREE_Q4(RQ, D) \
+    template [[host_name("attn_verify_tree_q4_rq" #RQ "_d" #D)]] \
+    kernel void attn_verify_tree_q4<RQ, D>(const device float *, const device uchar *, const device uchar *, \
+        device float *, constant AttnParams &, constant uint *, uint2, uint, uint, uint);
+ATTN_VERIFY_TREE_Q4(4, 128)
+#undef ATTN_VERIFY_TREE_Q4

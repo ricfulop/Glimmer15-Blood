@@ -4,11 +4,26 @@
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "metal_bridge.h"
+
+static uint64_t bc_metal4_active = 0;
+
+static bool bc_supports_metal4_nax(id<MTLDevice> d) {
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        const char *dis = getenv("GLIMMER_DISABLE_METAL4");
+        if (dis && dis[0] != '\0' && dis[0] != '0') return false;
+        return [d supportsFamily:MTLGPUFamilyApple10];
+    }
+#endif
+    (void)d;
+    return false;
+}
 
 static const char bc_msl[] = {
 #embed "kernels/common.metal"
@@ -58,7 +73,9 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 1: return d.recommendedMaxWorkingSetSize;
         case 2: return d.currentAllocatedSize;
         case 3: return [d supportsFamily:MTLGPUFamilyApple9];
+        case 4: return bc_supports_metal4_nax(d) ? 1ULL : 0ULL;
         case 5: return (uint64_t)getpagesize();
+        case 6: return bc_metal4_active;
         default: return 0;
     }
 }
@@ -110,10 +127,30 @@ int32_t bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len) {
 }
 int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
     @autoreleasepool {
+        id<MTLDevice> d = BC_OBJ(id<MTLDevice>, dev);
         NSError *e = nil;
+        id<MTLLibrary> l = nil;
+        bc_metal4_active = 0;
+#if defined(__MAC_26_0)
+        if (bc_supports_metal4_nax(d)) {
+            if (@available(macOS 26.0, *)) {
+                MTLCompileOptions *o4 = [MTLCompileOptions new];
+                o4.languageVersion = MTLLanguageVersion4_0;
+                o4.preprocessorMacros = @{ @"GLIMMER_METAL4_NAX": @1 };
+                l = [d newLibraryWithSource:@(bc_msl) options:o4 error:&e];
+                if (l) {
+                    bc_metal4_active = 1;
+                    *out_lib = bc_keep(l);
+                    return 0;
+                }
+                // Automatic graceful fallback to Metal 3.2 if Metal 4 compile fails on a future OS/driver.
+                e = nil;
+            }
+        }
+#endif
         MTLCompileOptions *o = [MTLCompileOptions new];
         o.languageVersion = MTLLanguageVersion3_2;
-        id<MTLLibrary> l = [BC_OBJ(id<MTLDevice>, dev) newLibraryWithSource:@(bc_msl) options:o error:&e];
+        l = [d newLibraryWithSource:@(bc_msl) options:o error:&e];
         if (!l) return bc_fail_ns(e, "shader compile failed");
         *out_lib = bc_keep(l);
         return 0;

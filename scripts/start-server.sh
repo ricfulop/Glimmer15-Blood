@@ -89,7 +89,7 @@ if [[ "$USE_MMPROJ" == "yes" && -f "$MMPROJ" ]]; then
   CMD+=(--mmproj "$MMPROJ")
 fi
 if [[ "$USE_DFLASH" == "yes" && -f "$DFLASH" ]]; then
-  CMD+=(--dflash "$DFLASH" --dflash-draft 7)
+  CMD+=(--dflash "$DFLASH")
 fi
 if (( ${#EXTRA_ARGS[@]} > 0 )); then
   CMD+=("${EXTRA_ARGS[@]}")

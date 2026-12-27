@@ -157,6 +157,81 @@ priv fn bench_one_tensor(g: Gpu, mm1: MatmulPipes, mm8: MatmulPipes, mm16: Matmu
     }
 }
 
+priv fn kda_time_pre(g: Gpu, mp: MatmulPrePipes, w: Buf, t: TensorRef, x: Buf, y: Buf, n_rows: u32, warmup: u32, iters: u32) -> u64 needs { GpuSys } fails { GpuError } {
+    for _w in 0u32..warmup {
+        let e = g.begin()?
+        mp.enc(e, w, t, at(x, 0), at(y, 0), n_rows)?
+        e.submit()?
+        let _sp = e.wait()?
+    }
+    let best_ns: u64 = std.u64.MAX
+    for _b in 0u32..3u32 {
+        let e = g.begin()?
+        for _i in 0u32..iters {
+            mp.enc(e, w, t, at(x, 0), at(y, 0), n_rows)?
+            e.barrier()?
+        }
+        e.submit()?
+        let sp = e.wait()?
+        let gpu_ns = if sp.end_ns > sp.start_ns { (sp.end_ns - sp.start_ns) / iters.to_u64() } else { 0u64 }
+        if gpu_ns > 0 && gpu_ns < best_ns { best_ns = gpu_ns }
+    }
+    if best_ns == std.u64.MAX { 0u64 } else { best_ns }
+}
+
+priv fn kda_judge_pre(g: Gpu, mm1: MatmulPipes, mp: MatmulPrePipes, w: Buf, t: TensorRef, x: Buf, y_ref: Buf, y_cand: Buf, n_rows: u32) -> (f64, f64) needs { GpuSys } fails { GpuError } {
+    let check_rows: [u32; 4] = [0u32, 1u32, n_rows / 2u32, n_rows - 1u32]
+    let e_ref = g.begin()?
+    for k in 0u64..4u64 {
+        let r = check_rows[k]
+        let x_off = r.to_u64() * t.n_in.to_u64() * 4
+        let y_off = k * t.n_out.to_u64() * 4
+        mm1.enc(e_ref, w, t, at(x, x_off), at(y_ref, y_off), 1)?
+    }
+    e_ref.submit()?
+    let _sp1 = e_ref.wait()?
+
+    let e_c = g.begin()?
+    mp.enc(e_c, w, t, at(x, 0), at(y_cand, 0), n_rows)?
+    e_c.submit()?
+    let _sp2 = e_c.wait()?
+
+    let check_cols = if t.n_out.to_u64() > 4096 { 4096u64 } else { t.n_out.to_u64() }
+    let max_abs: f64 = 0.0
+    let max_ref: f64 = 1e-6
+    for k in 0u64..4u64 {
+        let r = check_rows[k]
+        let ref_off = k * t.n_out.to_u64() * 4
+        let cand_off = r.to_u64() * t.n_out.to_u64() * 4
+        let rb: Vec<u8> = Vec.filled(check_cols * 4, 0u8)
+        let cb: Vec<u8> = Vec.filled(check_cols * 4, 0u8)
+        y_ref.read(ref_off, mut rb)?
+        y_cand.read(cand_off, mut cb)?
+        for i in 0u64..check_cols {
+            let rv = std.f32.from_bits(std.bytes.load_u32_le(rb, i * 4)).to_f64()
+            let cv = std.f32.from_bits(std.bytes.load_u32_le(cb, i * 4)).to_f64()
+            let d = if rv > cv { rv - cv } else { cv - rv }
+            let ar = if rv < 0.0 { -rv } else { rv }
+            if d > max_abs { max_abs = d }
+            if ar > max_ref { max_ref = ar }
+        }
+    }
+    (max_abs, max_abs / max_ref)
+}
+
+priv fn bench_pre_tensor(g: Gpu, mm1: MatmulPipes, mp: MatmulPrePipes, w: Buf, label: str, t: TensorRef, x: Buf, y_ref: Buf, y_cand: Buf, n_rows: u32) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let tname = kda_type_name(t.ggml_type)
+    let ns = kda_time_pre(g, mp, w, t, x, y_cand, n_rows, 1, 3)?
+    let flops = 2.0 * n_rows.to_f64() * t.n_in.to_f64() * t.n_out.to_f64()
+    let tflops = if ns > 0 { flops / (ns.to_f64() * 1000.0) } else { 0.0 }
+    let (err, rel) = kda_judge_pre(g, mm1, mp, w, t, x, y_ref, y_cand, n_rows)?
+    let ok = if rel <= 2e-3 { "PASS" } else { "FAIL" }
+    std.sys.Stdio.eprintln("  pre M=$n_rows $label ($tname ${t.n_in}x${t.n_out}): ${ms(ns)}ms (${fmt_f2(tflops)} TFLOP/s) err=${fmt_sci(err)} rel=${fmt_sci(rel)} [$ok]")
+    if rel > 2e-3 {
+        fail GpuError { message: "KDA prefill judge FAILED on $label M=$n_rows (rel_err=$rel)" }
+    }
+}
+
 pub fn kda_bench_cmd(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
     if args.len() < 2 {
         fail GpuError { message: "usage: blood_cpp kda-bench MODEL [--dflash DFLASH_GGUF]" }
@@ -178,6 +253,8 @@ pub fn kda_bench_cmd(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErr
     let mm1 = MatmulPipes.open(g, Shape { rows: 1, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK })?
     let mm8 = MatmulPipes.open(g, Shape { rows: 8, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK })?
     let mm16 = MatmulPipes.open_r16h(g, Shape { rows: 16, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK })?
+    let mp = MatmulPrePipes.open(g, Shape { rows: 1, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK })?
+    defer mp.release()
 
     // Allocate reusable activation / output scratch for up to 16 rows x 202048 outputs
     let max_in: u64 = 33280
@@ -185,16 +262,22 @@ pub fn kda_bench_cmd(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErr
     let x = g.buffer(16 * max_in * 4)?
     let y_ref = g.buffer(16 * max_out * 4)?
     let y_cand = g.buffer(16 * max_out * 4)?
-    let res = g.resident([m.buf, x, y_ref, y_cand])?
+    // Prefill scratch: 512 rows x 19968 (for M=64 & M=512 Metal 4 NAX vs Metal 3.2 judge)
+    let x_pre = g.buffer(512u64 * 19968u64 * 4)?
+    let y_pre = g.buffer(512u64 * 19968u64 * 4)?
+    let res = g.resident([m.buf, x, y_ref, y_cand, x_pre, y_pre])?
     defer {
         g.unresident(res)
         x.release()
         y_ref.release()
         y_cand.release()
+        x_pre.release()
+        y_pre.release()
     }
     kda_fill_x(x, 16, 33280)?
+    kda_fill_x(x_pre, 512, 19968)?
 
-    std.sys.Stdio.eprintln("=== KDA Metal Kernel Judge: Target 30B Real Tensors ===")
+    std.sys.Stdio.eprintln("=== KDA Metal Kernel Judge: Target 30B Real Tensors (metal4_nax=${g.has_metal4_nax()}) ===")
     let l0 = m.weights.layers[0]
     // Find a representative IQ3_S ffn_gate if layer 0 uses IQ2_S
     let gate_iq3: Option<TensorRef> = .None
@@ -204,15 +287,21 @@ pub fn kda_bench_cmd(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuErr
             break
         }
     }
-    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.ffn_down", l0.ffn_down, x, y_ref, y_cand, false)?
+    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.ffn_down", l0.ffn_down, x, y_ref, y_cand, true)?
     if gate_iq3 is .Some(g3) {
-        bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blkN.ffn_gate", g3, x, y_ref, y_cand, false)?
+        bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blkN.ffn_gate", g3, x, y_ref, y_cand, true)?
     }
-    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.ffn_gate", l0.ffn_gate, x, y_ref, y_cand, false)?
-    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.attn_gate", l0.attn_gate, x, y_ref, y_cand, false)?
-    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.attn_q", l0.attn_q, x, y_ref, y_cand, false)?
-    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.attn_out", l0.attn_output, x, y_ref, y_cand, false)?
-    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "lm_head", m.weights.output, x, y_ref, y_cand, false)?
+    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.ffn_gate", l0.ffn_gate, x, y_ref, y_cand, true)?
+    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.attn_gate", l0.attn_gate, x, y_ref, y_cand, true)?
+    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.attn_q", l0.attn_q, x, y_ref, y_cand, true)?
+    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "blk0.attn_out", l0.attn_output, x, y_ref, y_cand, true)?
+    bench_one_tensor(g, mm1, mm8, mm16, m.buf, "lm_head", m.weights.output, x, y_ref, y_cand, true)?
+
+    std.sys.Stdio.eprintln("=== KDA Metal Kernel Judge: Prefill mul_mm_pre (metal4_nax=${g.has_metal4_nax()}) ===")
+    bench_pre_tensor(g, mm1, mp, m.buf, "blk0.ffn_down", l0.ffn_down, x_pre, y_ref, y_pre, 64)?
+    bench_pre_tensor(g, mm1, mp, m.buf, "blk0.ffn_down", l0.ffn_down, x_pre, y_ref, y_pre, 512)?
+    bench_pre_tensor(g, mm1, mp, m.buf, "blk0.ffn_gate", l0.ffn_gate, x_pre, y_ref, y_pre, 512)?
+    bench_pre_tensor(g, mm1, mp, m.buf, "blk0.attn_q", l0.attn_q, x_pre, y_ref, y_pre, 512)?
 
     // Benchmark DFlash-2 hot kernels if provided
     if !dflash_path.is_empty() {

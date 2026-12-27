@@ -15,6 +15,75 @@ kernel void dflash_tap_copy(
     tap[(r * n_taps + tap_slot) * dim + d] = x[r * dim + d];
 }
 
+// Register-buffered in-place compaction for DDTree winning path (committed <= 16 nodes).
+// Compacts SWA FP16 ring slots (pos0 + win_nodes[k]) % cap -> (pos0 + k) % cap across all layers & KV heads.
+// Grid: (n_swa_layers * kv_heads, 1, 1), threads: head_dim (128).
+kernel void dflash_compact_kv_swa(
+    device half *k_cache [[buffer(0)]],
+    device half *v_cache [[buffer(1)]],
+    constant uint *p [[buffer(2)]],
+    uint lh [[threadgroup_position_in_grid]],
+    uint d [[thread_position_in_threadgroup]])
+{
+    uint pos0 = p[0], cap = p[1], D = p[2], committed = p[3];
+    if (d >= D || committed == 0u || committed > 16u) return;
+    ulong base = ulong(lh) * cap * D + d;
+    half tk[16], tv[16];
+    for (uint k = 0u; k < committed; ++k) {
+        uint src_slot = (pos0 + p[4u + k]) % cap;
+        tk[k] = k_cache[base + ulong(src_slot) * D];
+        tv[k] = v_cache[base + ulong(src_slot) * D];
+    }
+    for (uint k = 0u; k < committed; ++k) {
+        uint dst_slot = (pos0 + k) % cap;
+        k_cache[base + ulong(dst_slot) * D] = tk[k];
+        v_cache[base + ulong(dst_slot) * D] = tv[k];
+    }
+}
+
+// Compacts Global INT4 (q4_gs32_zpf16) slots (pos0 + win_nodes[k]) -> (pos0 + k) across all global layers & KV heads.
+// Grid: (n_glob_layers * kv_heads, 1, 1), threads: tok_words (= tok_bytes / 4, e.g. 20 for D=128).
+kernel void dflash_compact_kv_q4(
+    device uint *k_cache [[buffer(0)]],
+    device uint *v_cache [[buffer(1)]],
+    constant uint *p [[buffer(2)]],
+    uint lh [[threadgroup_position_in_grid]],
+    uint w [[thread_position_in_threadgroup]])
+{
+    uint pos0 = p[0], cap = p[1], tok_words = p[2], committed = p[3];
+    if (w >= tok_words || committed == 0u || committed > 16u) return;
+    ulong base = ulong(lh) * cap * tok_words + w;
+    uint tk[16], tv[16];
+    for (uint k = 0u; k < committed; ++k) {
+        uint src_slot = pos0 + p[4u + k];
+        tk[k] = k_cache[base + ulong(src_slot) * tok_words];
+        tv[k] = v_cache[base + ulong(src_slot) * tok_words];
+    }
+    for (uint k = 0u; k < committed; ++k) {
+        uint dst_slot = pos0 + k;
+        k_cache[base + ulong(dst_slot) * tok_words] = tk[k];
+        v_cache[base + ulong(dst_slot) * tok_words] = tv[k];
+    }
+}
+
+// Compacts DFlash tap_buf rows win_nodes[k] -> k in-place (row_stride = n_taps * dim).
+// Grid: ((row_stride + 255) / 256, 1, 1), threads: 256.
+kernel void dflash_compact_tap(
+    device float *tap [[buffer(0)]],
+    constant uint *p [[buffer(1)]],
+    uint col [[thread_position_in_grid]])
+{
+    uint row_stride = p[0], committed = p[1];
+    if (col >= row_stride || committed == 0u || committed > 16u) return;
+    float tmp[16];
+    for (uint k = 0u; k < committed; ++k) {
+        tmp[k] = tap[ulong(p[2u + k]) * row_stride + col];
+    }
+    for (uint k = 0u; k < committed; ++k) {
+        tap[ulong(k) * row_stride + col] = tmp[k];
+    }
+}
+
 // Block-local causal grouped convolution:
 //   base:  [2, taps, dim] (F32)
 //   delta: [T, 2, taps, dim / group_size] (F32)

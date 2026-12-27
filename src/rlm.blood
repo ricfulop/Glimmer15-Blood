@@ -233,7 +233,7 @@ priv fn run_rlm_single(g: Gpu, m: Model, tok: Tokenizer, cfg: RlmConfig, prompt_
             let (am0, lg0) = gr.verify_block([cur_tok], dfs[0], !greedy, false)?
             gr.prefix_len = pos0 + 1
             dfs[0].ingest_ctx(1, pos0)?
-            let first_id = if greedy { am0[0] } else { sm.sample(lg0, sp) }
+            let first_id = if greedy { am0[0] } else { sm.sample_at_pos(lg0, sp, pos0) }
             turn_comp += 1
             turn_toks.push(first_id)
             let _d0 = parser.push_token(first_id, tok.token_bytes(first_id), c)

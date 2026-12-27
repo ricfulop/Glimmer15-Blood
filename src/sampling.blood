@@ -1,5 +1,35 @@
-/// Token sampling: greedy argmax, temperature, top-k, and top-p (nucleus) with SplitMix64 PRNG.
+/// Token sampling: greedy argmax, temperature, top-k, top-p (nucleus), and Zero Entropy (ZE / MZE)
+/// deterministic Gumbel-Max speculative verification (`arXiv:2612.25280`).
 namespace bcpp
+
+/// Speculative verification strategy for non-greedy (`temperature > 0`) decoding:
+/// - `ZeroEntropy` (default): lossless deterministic Gumbel-Max coupling keyed by `(seed, abs_pos, token_id)`.
+///   Guarantees 100% bit-exact parity with non-speculative `sample_at_pos` and exact target distribution.
+/// - `MonotoneZE` (opt-in `--spec-mode mze`): accepts a draft child `d` if `d == y*` OR `p_target(d) >= p_target(y*)`.
+/// - `Standard`: classic lossless rejection sampling `min(1, p(d)/q(d))`.
+@derive(Copy)
+pub enum SpecMode {
+    Standard
+    ZeroEntropy
+    MonotoneZE
+}
+
+pub fn parse_spec_mode(s: str) -> SpecMode fails { GpuError } {
+    match s {
+        "ze" => SpecMode.ZeroEntropy
+        "mze" => SpecMode.MonotoneZE
+        "standard" => SpecMode.Standard
+        _ => fail GpuError { message: "unknown --spec-mode '$s' (expected ze, mze, or standard)" }
+    }
+}
+
+pub fn SpecMode.name(m: SpecMode) -> str {
+    match m {
+        SpecMode.ZeroEntropy => "ze"
+        SpecMode.MonotoneZE => "mze"
+        SpecMode.Standard => "standard"
+    }
+}
 
 @derive(Copy)
 pub struct SampleParams {
@@ -19,21 +49,56 @@ pub fn SampleParams.default() -> SampleParams {
 @derive(Copy)
 pub struct Sampler {
     priv state: u64
+    pub base_seed: u64
+    pub spec_mode: SpecMode
 }
 
 pub fn Sampler.new(seed: u64) -> Sampler {
     let s = if seed == 0 { 0x9E3779B97F4A7C15u64 } else { seed }
-    Sampler { state: s }
+    Sampler { state: s, base_seed: s, spec_mode: SpecMode.ZeroEntropy }
+}
+
+pub fn Sampler.with_mode(seed: u64, mode: SpecMode) -> Sampler {
+    let sm = Sampler.new(seed)
+    sm.spec_mode = mode
+    sm
 }
 
 pub fn Sampler.from_os() -> Sampler needs { std.sys.Random } {
+    Sampler.from_os_with_mode(SpecMode.ZeroEntropy)
+}
+
+pub fn Sampler.from_os_with_mode(mode: SpecMode) -> Sampler needs { std.sys.Random } {
     let seed = try {
         let bs = std.sys.Random.bytes(8)?
         std.bytes.load_u64_le(bs, 0)
     } catch {
         std.os.Errno { .. } => 0xD1B54A32D192ED03u64
     }
-    Sampler.new(seed)
+    Sampler.with_mode(seed, mode)
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+/// Position- and token-keyed deterministic uniform random variable strictly in `(0, 1)`.
+@overflow(wrap)
+pub fn pos_tok_uniform(seed: u64, abs_pos: u32, token_id: u32) -> f64 {
+    let h = mix64(seed ^ (abs_pos.to_u64() * 0x9E3779B97F4A7C15u64) ^ (token_id.to_u64() * 0xBF58476D1CE4E5B9u64))
+    let u53 = (h >> 11).to_f64()
+    (u53 + 0.5) / 9007199254740992.0
+}
+
+/// Deterministic standard Gumbel(0, 1) noise keyed by `(seed, abs_pos, token_id)`: `-ln(-ln(u))`.
+/// By the Gumbel-Max theorem, `argmax_v (ln p(v) + gumbel_noise(seed, pos, v))` is exact `p(v)`.
+pub fn gumbel_noise(seed: u64, abs_pos: u32, token_id: u32) -> f32 {
+    let u = pos_tok_uniform(seed, abs_pos, token_id)
+    (-std.f64.ln(-std.f64.ln(u))).to_f32()
 }
 
 @overflow(wrap)
@@ -240,6 +305,81 @@ pub fn Sampler.sample(mut sm: Sampler, logits: [f32], p: SampleParams) -> u32 {
     top[kept_n - 1].id
 }
 
+/// Deterministic Gumbel-Max draw from a normalized `target_dist` at `(seed, abs_pos)`.
+/// Returns `(token_id, target_prob)` with exact marginal distribution `P(id = v) = p(v)`.
+pub fn sample_dist_gumbel(dist: [CandProb], seed: u64, abs_pos: u32) -> (u32, f32) {
+    if dist.is_empty() { return (0u32, 0.0f32) }
+    let best_id = dist[0].id
+    let best_p = dist[0].prob
+    let best_s = std.f32.from_bits(0xFF800000u32)
+    for c in dist {
+        if c.prob > 0.0f32 {
+            let s = std.f64.ln(c.prob.to_f64()).to_f32() + gumbel_noise(seed, abs_pos, c.id)
+            if s > best_s || (s == best_s && c.id < best_id) {
+                best_s = s
+                best_id = c.id
+                best_p = c.prob
+            }
+        }
+    }
+    (best_id, best_p)
+}
+
+/// Position-keyed deterministic sampling for Zero Entropy (`ZE`) / `MZE` parity with non-speculative `r1`.
+/// When greedy (`temperature <= 0 || top_k == 1`), returns exact argmax.
+/// When `spec_mode` is `ZeroEntropy` or `MonotoneZE`, draws via Gumbel-Max keyed by `(base_seed, abs_pos)`.
+pub fn Sampler.sample_at_pos(mut sm: Sampler, logits: [f32], p: SampleParams, abs_pos: u32) -> u32 {
+    if logits.is_empty() { return 0u32 }
+    if p.temperature <= 0.0f32 || p.top_k == 1 {
+        return sm.sample(logits, p)
+    }
+    if sm.spec_mode is SpecMode.Standard {
+        return sm.sample(logits, p)
+    }
+    let dist = target_dist(logits, p)
+    let (tok, _prob) = sample_dist_gumbel(dist, sm.base_seed, abs_pos)
+    tok
+}
+
+/// Zero Entropy (`ZE`) / Monotone Zero Entropy (`MZE`) verification at a single tree node (`abs_pos`).
+/// Given `child_nodes` (indices into tree) and `child_tokens` (parallel token IDs of those children):
+/// - `ZE` (lossless exact): computes deterministic `y* = sample_dist_gumbel(dist, seed, abs_pos)`.
+///   If any child matches `y*`, returns `(true, matched_child_node, y*)`; else `(false, 0, y*)`.
+/// - `MZE` (monotone counterfactual): if any child matches `y*`, accepts it; otherwise finds the child
+///   with highest target probability `p(c)` and accepts it iff `p(c) >= p(y*)`.
+pub fn verify_node_ze(dist: [CandProb], seed: u64, abs_pos: u32, monotone: bool, child_nodes: [u32], child_tokens: [u32]) -> (bool, u32, u32) {
+    let (y_star, p_star) = sample_dist_gumbel(dist, seed, abs_pos)
+    // Exact ZE match first
+    for i in 0u64..child_nodes.len() {
+        if child_tokens[i] == y_star {
+            return (true, child_nodes[i], y_star)
+        }
+    }
+    // Optional MZE monotone acceptance: accept highest-p child if p(child) >= p(y*).
+    if monotone && !child_nodes.is_empty() {
+        let best_idx: u64 = 0
+        let best_p: f32 = -1.0f32
+        let found = false
+        for i in 0u64..child_nodes.len() {
+            let ct = child_tokens[i]
+            for c in dist {
+                if c.id == ct {
+                    if c.prob > best_p {
+                        best_p = c.prob
+                        best_idx = i
+                        found = true
+                    }
+                    break
+                }
+            }
+        }
+        if found && best_p >= p_star {
+            return (true, child_nodes[best_idx], child_tokens[best_idx])
+        }
+    }
+    (false, 0u32, y_star)
+}
+
 test "Sampler greedy returns exact argmax and ties toward lower ID" {
     let sm = Sampler.new(42)
     assert sm.sample([1.0f32, 3.5f32, 3.5f32, 2.0f32], SampleParams.greedy()) == 1
@@ -255,5 +395,32 @@ test "Sampler with temperature and top_p is deterministic for a fixed seed" {
         let a = s1.sample(logits, p)
         let b = s2.sample(logits, p)
         assert a == b && a < 5
+    }
+}
+
+test "Zero Entropy ZE verification is bit-identical to sample_at_pos and MZE is monotone" {
+    let logits = [0.5f32, 2.2f32, 2.1f32, 1.8f32, 0.2f32]
+    let sp = SampleParams { temperature: 0.8f32, top_p: 0.95f32, top_k: 5 }
+    let sm = Sampler.with_mode(999, SpecMode.ZeroEntropy)
+    let dist = target_dist(logits, sp)
+
+    for pos in 0u32..32 {
+        let ref_tok = sm.sample_at_pos(logits, sp, pos)
+        // ZE with matching child accepts exact ref_tok
+        let (ok1, node1, tok1) = verify_node_ze(dist, sm.base_seed, pos, false, [3u32, 7u32], [4u32, ref_tok])
+        assert ok1 && node1 == 7u32 && tok1 == ref_tok
+        // ZE without matching child rejects and emits exact ref_tok
+        let wrong = if ref_tok == 0u32 { 4u32 } else { 0u32 }
+        let (ok2, _n2, tok2) = verify_node_ze(dist, sm.base_seed, pos, false, [2u32], [wrong])
+        assert !ok2 && tok2 == ref_tok
+        // MZE with highest-probability token 1 always guarantees p(emitted) >= p(ref_tok)
+        let (_ok3, _n3, tok3) = verify_node_ze(dist, sm.base_seed, pos, true, [5u32], [1u32])
+        let p_ref: f32 = 0.0f32
+        let p_mze: f32 = 0.0f32
+        for c in dist {
+            if c.id == ref_tok { p_ref = c.prob }
+            if c.id == tok3 { p_mze = c.prob }
+        }
+        assert p_mze >= p_ref
     }
 }

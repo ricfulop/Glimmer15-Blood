@@ -52,6 +52,9 @@ pub struct DFlashLayer {
 @derive(Copy)
 pub struct DFlashPipes {
     pub tap_copy: Pipe
+    pub compact_kv_swa: Pipe
+    pub compact_kv_q4: Pipe
+    pub compact_tap: Pipe
     pub grouped_conv: Pipe
     pub rope_neox_kv_store: Pipe
     pub rope_neox_q: Pipe
@@ -66,6 +69,9 @@ pub fn DFlashPipes.open(g: Gpu, s: Shape) -> DFlashPipes needs { GpuSys } fails 
     let c = s.consts()
     DFlashPipes {
         tap_copy: g.pipeline("dflash_tap_copy", c)?,
+        compact_kv_swa: g.pipeline("dflash_compact_kv_swa", c)?,
+        compact_kv_q4: g.pipeline("dflash_compact_kv_q4", c)?,
+        compact_tap: g.pipeline("dflash_compact_tap", c)?,
         grouped_conv: g.pipeline("dflash_grouped_conv", c)?,
         rope_neox_kv_store: g.pipeline("dflash_rope_neox_kv_store", c)?,
         rope_neox_q: g.pipeline("dflash_rope_neox_q", c)?,
@@ -78,12 +84,12 @@ pub fn DFlashPipes.open(g: Gpu, s: Shape) -> DFlashPipes needs { GpuSys } fails 
 }
 
 pub fn DFlashPipes.release(p: DFlashPipes) needs { GpuSys } {
-    for pp in [p.tap_copy, p.grouped_conv, p.rope_neox_kv_store, p.rope_neox_q, p.attn_swa, p.topk16, p.topk16_part, p.topk16_merge, p.selector_score] {
+    for pp in [p.tap_copy, p.compact_kv_swa, p.compact_kv_q4, p.compact_tap, p.grouped_conv, p.rope_neox_kv_store, p.rope_neox_q, p.attn_swa, p.topk16, p.topk16_part, p.topk16_merge, p.selector_score] {
         pp.release()
     }
 }
 
-/// Output of one DFlash-2 draft proposal: `tokens = [anchor, d_1, ..., d_{n_draft}]`,
+/// Output of one DFlash-2 linear draft proposal: `tokens = [anchor, d_1, ..., d_{n_draft}]`,
 /// plus per-step top-K proposal distribution (`q_probs[s]`, `q_ids[s*K..(s+1)*K]`, `q_dist[s*K..(s+1)*K]`)
 /// for lossless stochastic rejection sampling when `temperature > 0`.
 pub struct DraftProposal {
@@ -94,10 +100,34 @@ pub struct DraftProposal {
     pub top_k: u32
 }
 
+/// Up to 16-node DDTree / PRESTO speculative draft tree in topological order (`parent[i] < i` for `i > 0`).
+/// Node `0` is always the anchor token at `depth[0] = 0`, `anc_mask[0] = 1`.
+pub struct DraftTree {
+    pub tokens: Vec<u32>
+    pub parent: Vec<u32>
+    pub depth: Vec<u32>
+    pub anc_mask: Vec<u32>
+    pub cand_k: Vec<u32>
+    pub q_probs: Vec<f32>
+    pub q_ids: Vec<u32>
+    pub q_dist: Vec<f32>
+    pub top_k: u32
+}
+
+/// True iff this tree has any non-linear branch (`parent[i] != i - 1` for some `i > 0`).
+pub fn DraftTree.is_branching(t: DraftTree) -> bool {
+    for i in 1u64..t.tokens.len() {
+        if t.parent[i] != (i - 1).to_u32() { return true }
+    }
+    false
+}
+
 pub struct DFlash {
     pub config: DFlashConfig
     pub target_layers: Vec<u32>
     pub n_draft: u32
+    /// Maximum nodes in DDTree/PRESTO draft tree (`0` = legacy linear chain of `n_draft + 1`, `2..=16` = tree).
+    pub tree_budget: u32
     pub ctx_len: u32
     /// Pending un-ingested rows sitting in `tap_buf` (`(n_new, ctx_start)`), fused into the next `propose` command buffer!
     priv pending_n: u32
@@ -249,7 +279,7 @@ pub fn DFlash.open(g: Gpu, path: str, target_cfg: Config, n_draft_req: u32) -> D
         fail GpuError { message: "dflash: expected block_size 16, got $block_size" }
     }
     let max_draft = block_size - 1
-    let n_draft = if n_draft_req == 0 { 7u32 } else if n_draft_req > max_draft { max_draft } else { n_draft_req }
+    let n_draft = if n_draft_req == 0 { max_draft } else if n_draft_req > max_draft { max_draft } else { n_draft_req }
 
     let fc = df_need(by_name, "fc.weight")?
     let enc_norm = df_need(by_name, "enc.output_norm.weight")?
@@ -372,6 +402,7 @@ pub fn DFlash.open(g: Gpu, path: str, target_cfg: Config, n_draft_req: u32) -> D
         config: cfg,
         target_layers: target_layers,
         n_draft: n_draft,
+        tree_budget: 16u32,
         ctx_len: 0,
         pending_n: 0,
         pending_start: 0,
@@ -474,9 +505,21 @@ priv fn enc_rope_neox_q(df: DFlash, e: Enc, buf: Buf, n_heads: u32, pos0: u32) n
     e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
 
-/// Fast small-batch matmul dispatch: uses dedicated r1/r8/r16 decode GEMMs for 1..=16 rows
-/// (reading each weight block ONCE across all rows) and `mm_pre` only for >16 rows.
+/// Fast small-batch matmul dispatch for the DFlash drafter (r16h FP16-MMA allowed).
 pub fn DFlash.mat(df: DFlash, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n: u32) needs { GpuSys } fails { GpuError } {
+    if n == 1 {
+        df.mm1.enc(e, w, t, x, y, 1)?
+    } else if n <= 8 {
+        df.mm8.enc(e, w, t, x, y, 8)?
+    } else if n <= 16 {
+        df.mm16.enc(e, w, t, x, y, 16)?
+    } else {
+        df.mm_pre.enc(e, w, t, x, y, n)?
+    }
+}
+
+/// Exact small-batch matmul dispatch for 30B target verification (`r1` / `r8` / `r16h` or `r16`).
+pub fn DFlash.mat_target(df: DFlash, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n: u32) needs { GpuSys } fails { GpuError } {
     if n == 1 {
         df.mm1.enc(e, w, t, x, y, 1)?
     } else if n <= 8 {
@@ -616,9 +659,296 @@ pub fn select_stochastic_path(anchor: u32, n_draft: u32, k: u32, top_ids: [u32],
     DraftProposal { tokens: tokens, q_probs: q_probs, q_ids: q_ids, q_dist: q_dist, top_k: k }
 }
 
-/// Runs the 5-layer DFlash-2 draft model on `[anchor, MASK, ..., MASK]` at `pos0 = df.ctx_len`
-/// and returns `[anchor, d_1, ..., d_{n_draft}]` (length `n_draft + 1`).
-pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32, sp: SampleParams, mut sm: Sampler) -> DraftProposal needs { GpuSys } fails { GpuError } {
+/// Builds a topological up-to-16-node DDTree / PRESTO draft tree (`arXiv:2604.12989`, `2607.22634`)
+/// from the bilinear CandidateSelector `scores[s, prev_k, cand_k]` and `top_ids[s, cand_k]`.
+/// When `temp > 0` and `spec_mode` is `ZeroEntropy` or `MonotoneZE`, couples tree priority to the
+/// shared deterministic Gumbel noise `gumbel_noise(ze_seed, pos0 + s, cand_id)` (`arXiv:2612.25280`).
+pub fn build_draft_tree(
+    anchor: u32,
+    n_draft: u32,
+    k: u32,
+    top_ids: [u32],
+    scores: [f32],
+    max_nodes_req: u32,
+    max_depth_req: u32,
+    temp: f32,
+    ze_seed: u64,
+    pos0: u32,
+    spec_mode: SpecMode,
+    mut sm: Sampler,
+) -> DraftTree {
+    let ku = k.to_u64()
+    let eff_depth = if max_depth_req < n_draft { max_depth_req } else { n_draft }
+    let greedy = temp <= 0.0f32
+
+    // Trivial 1-node root tree (e.g., max_emit == 1 or n_draft == 0)
+    if eff_depth == 0 || max_nodes_req == 1 {
+        return DraftTree {
+            tokens: [anchor],
+            parent: [0u32],
+            depth: [0u32],
+            anc_mask: [1u32],
+            cand_k: [0u32],
+            q_probs: [1.0f32],
+            q_ids: [],
+            q_dist: [],
+            top_k: k,
+        }
+    }
+
+    // Legacy linear-chain mode when max_nodes_req == 0 (`--dflash-tree 0`)
+    if max_nodes_req == 0 {
+        let n_len = eff_depth.to_u64() + 1
+        let tokens: Vec<u32> = Vec.with_capacity(n_len)
+        let parent: Vec<u32> = Vec.with_capacity(n_len)
+        let depth: Vec<u32> = Vec.with_capacity(n_len)
+        let anc_mask: Vec<u32> = Vec.with_capacity(n_len)
+        let cand_k: Vec<u32> = Vec.with_capacity(n_len)
+        let q_probs: Vec<f32> = Vec.with_capacity(n_len)
+        let q_ids: Vec<u32> = []
+        let q_dist: Vec<f32> = []
+        if greedy {
+            let path = select_greedy_path(anchor, eff_depth, k, top_ids, scores)
+            for i in 0u64..path.len() {
+                tokens.push(path[i])
+                parent.push(if i == 0 { 0u32 } else { (i - 1).to_u32() })
+                depth.push(i.to_u32())
+                anc_mask.push((1u32 << (i.to_u32() + 1)) - 1u32)
+                cand_k.push(0u32)
+                q_probs.push(1.0f32)
+            }
+        } else if !(spec_mode is SpecMode.Standard) {
+            // Linear Gumbel-coupled chain for ZE/MZE
+            tokens.push(anchor)
+            parent.push(0u32)
+            depth.push(0u32)
+            anc_mask.push(1u32)
+            cand_k.push(0u32)
+            q_probs.push(1.0f32)
+            let prev: u64 = 0
+            let inv_t = 1.0f32 / temp
+            for s in 0u64..eff_depth.to_u64() {
+                let rb = (s * ku + prev) * ku
+                let max_v = scores[rb]
+                for c in 1u64..ku { if scores[rb + c] > max_v { max_v = scores[rb + c] } }
+                let sum: f32 = 0.0f32
+                let exps: Vec<f32> = Vec.with_capacity(ku)
+                for c in 0u64..ku {
+                    let w = std.f32.exp((scores[rb + c] - max_v) * inv_t)
+                    exps.push(w)
+                    sum += w
+                }
+                let best_c: u64 = 0
+                let best_g = std.f32.from_bits(0xFF800000u32)
+                for c in 0u64..ku {
+                    let p = if sum > 0.0f32 { exps[c] / sum } else { 1.0f32 / ku.to_f32() }
+                    let lp = if p > 0.0f32 { std.f64.ln(p.to_f64()).to_f32() } else { -30.0f32 }
+                    let gs = lp + gumbel_noise(ze_seed, pos0 + s.to_u32(), top_ids[s * ku + c])
+                    if gs > best_g {
+                        best_g = gs
+                        best_c = c
+                    }
+                }
+                let idx = (s + 1).to_u32()
+                tokens.push(top_ids[s * ku + best_c])
+                parent.push(idx - 1)
+                depth.push(idx)
+                anc_mask.push((1u32 << (idx + 1)) - 1u32)
+                cand_k.push(best_c.to_u32())
+                q_probs.push(if sum > 0.0f32 { exps[best_c] / sum } else { 1.0f32 })
+                prev = best_c
+            }
+        } else {
+            let prop = select_stochastic_path(anchor, eff_depth, k, top_ids, scores, temp, mut sm)
+            for i in 0u64..prop.tokens.len() {
+                tokens.push(prop.tokens[i])
+                parent.push(if i == 0 { 0u32 } else { (i - 1).to_u32() })
+                depth.push(i.to_u32())
+                anc_mask.push((1u32 << (i.to_u32() + 1)) - 1u32)
+                cand_k.push(0u32)
+                q_probs.push(if i == 0 { 1.0f32 } else { prop.q_probs[i - 1] })
+            }
+            for id in prop.q_ids { q_ids.push(id) }
+            for pr in prop.q_dist { q_dist.push(pr) }
+        }
+        return DraftTree {
+            tokens: tokens,
+            parent: parent,
+            depth: depth,
+            anc_mask: anc_mask,
+            cand_k: cand_k,
+            q_probs: q_probs,
+            q_ids: q_ids,
+            q_dist: q_dist,
+            top_k: k,
+        }
+    }
+
+    // DDTree / PRESTO best-first expansion up to `budget` (<= 16) nodes.
+    let budget = if max_nodes_req > 16u32 { 16u32 } else { max_nodes_req }
+    let inv_t = if temp > 0.0f32 { 1.0f32 / temp } else { 1.0f32 }
+    // For exact ZE, couple draft tree priority to shared Gumbel noise g(seed, pos, tok).
+    // For MZE, unperturbed log_p maximizes P(p_target(d) >= p_target(y*)) across tree branches!
+    let use_gumbel = !greedy && (spec_mode is SpecMode.ZeroEntropy)
+
+    // Precompute transition probabilities & log-probs for each (s, prev_k, c).
+    let total_entries = eff_depth.to_u64() * ku * ku
+    let probs: Vec<f32> = Vec.filled(total_entries, 0.0f32)
+    let log_p: Vec<f32> = Vec.filled(total_entries, -30.0f32)
+    for s in 0u64..eff_depth.to_u64() {
+        let pk_lim = if s == 0 { 1u64 } else { ku }
+        for pk in 0u64..pk_lim {
+            let rb = (s * ku + pk) * ku
+            let max_v = scores[rb]
+            for c in 1u64..ku { if scores[rb + c] > max_v { max_v = scores[rb + c] } }
+            let sum: f64 = 0.0
+            for c in 0u64..ku {
+                let w = std.f64.exp(((scores[rb + c] - max_v) * inv_t).to_f64())
+                probs[rb + c] = w.to_f32()
+                sum += w
+            }
+            if sum > 0.0 {
+                let lse = std.f64.ln(sum)
+                for c in 0u64..ku {
+                    let p = probs[rb + c].to_f64() / sum
+                    probs[rb + c] = p.to_f32()
+                    log_p[rb + c] = (((scores[rb + c] - max_v) * inv_t).to_f64() - lse).to_f32()
+                }
+            }
+        }
+    }
+
+    let tokens: Vec<u32> = Vec.with_capacity(budget.to_u64())
+    let parent: Vec<u32> = Vec.with_capacity(budget.to_u64())
+    let depth: Vec<u32> = Vec.with_capacity(budget.to_u64())
+    let anc_mask: Vec<u32> = Vec.with_capacity(budget.to_u64())
+    let cand_k: Vec<u32> = Vec.with_capacity(budget.to_u64())
+    let q_probs: Vec<f32> = Vec.with_capacity(budget.to_u64())
+    let cum_score: Vec<f32> = Vec.with_capacity(budget.to_u64())
+    let expanded: Vec<u32> = Vec.with_capacity(budget.to_u64())
+
+    tokens.push(anchor)
+    parent.push(0u32)
+    depth.push(0u32)
+    anc_mask.push(1u32)
+    cand_k.push(0u32)
+    q_probs.push(1.0f32)
+    cum_score.push(0.0f32)
+    expanded.push(0u32)
+
+    let neg_inf = std.f32.from_bits(0xFF800000u32)
+    while tokens.len().to_u32() < budget {
+        let found = false
+        let best_score = neg_inf
+        let best_u: u64 = 0
+        let best_c: u64 = 0
+        let best_tok: u32 = 0
+        let best_q: f32 = 0.0f32
+
+        for u in 0u64..tokens.len() {
+            let d_u = depth[u]
+            if d_u >= eff_depth { continue }
+            let s = d_u.to_u64()
+            let pk = if s == 0 { 0u64 } else { cand_k[u].to_u64() }
+            let rb = (s * ku + pk) * ku
+            let exp_mask = expanded[u]
+
+            // If Zero Entropy (ZE/MZE), normalize Gumbel-perturbed log-scores across candidates at this node
+            // so the tree preferentially branches on the top Gumbel-Max contenders under shared randomness!
+            let g_lse: f64 = 0.0
+            let g_scores: Vec<f32> = []
+            if use_gumbel {
+                let g_max = neg_inf
+                for c in 0u64..ku {
+                    let gs = log_p[rb + c] + gumbel_noise(ze_seed, pos0 + d_u, top_ids[s * ku + c])
+                    g_scores.push(gs)
+                    if gs > g_max { g_max = gs }
+                }
+                let g_sum: f64 = 0.0
+                for c in 0u64..ku {
+                    g_sum += std.f64.exp((g_scores[c] - g_max).to_f64())
+                }
+                g_lse = g_max.to_f64() + std.f64.ln(if g_sum > 0.0 { g_sum } else { 1.0 })
+            }
+
+            for c in 0u64..ku {
+                if ((exp_mask >> c.to_u32()) & 1u32) != 0u32 { continue }
+                let tok = top_ids[s * ku + c]
+                // Deduplicate sibling token IDs under the same parent
+                let dup = for v in 1u64..tokens.len() {
+                    if parent[v] == u.to_u32() && tokens[v] == tok { break true }
+                } else {
+                    false
+                }
+                if dup { continue }
+
+                let step_lp = if use_gumbel {
+                    (g_scores[c].to_f64() - g_lse).to_f32()
+                } else {
+                    log_p[rb + c]
+                }
+                let sc = cum_score[u] + step_lp
+                if !found || sc > best_score {
+                    found = true
+                    best_score = sc
+                    best_u = u
+                    best_c = c
+                    best_tok = tok
+                    best_q = probs[rb + c]
+                }
+            }
+        }
+        if !found { break }
+        let idx = tokens.len().to_u32()
+        tokens.push(best_tok)
+        parent.push(best_u.to_u32())
+        depth.push(depth[best_u] + 1u32)
+        anc_mask.push(anc_mask[best_u] | (1u32 << idx))
+        cand_k.push(best_c.to_u32())
+        q_probs.push(best_q)
+        cum_score.push(best_score)
+        expanded[best_u] = expanded[best_u] | (1u32 << best_c.to_u32())
+        expanded.push(0u32)
+    }
+
+    // Populate per-node child-step distributions when Standard stochastic mode is active.
+    let q_ids: Vec<u32> = []
+    let q_dist: Vec<f32> = []
+    if !greedy && (spec_mode is SpecMode.Standard) {
+        for u in 0u64..tokens.len() {
+            let d_u = depth[u]
+            if d_u < eff_depth {
+                let s = d_u.to_u64()
+                let pk = if s == 0 { 0u64 } else { cand_k[u].to_u64() }
+                let rb = (s * ku + pk) * ku
+                for c in 0u64..ku {
+                    q_ids.push(top_ids[s * ku + c])
+                    q_dist.push(probs[rb + c])
+                }
+            } else {
+                for _c in 0u64..ku {
+                    q_ids.push(0u32)
+                    q_dist.push(0.0f32)
+                }
+            }
+        }
+    }
+
+    DraftTree {
+        tokens: tokens,
+        parent: parent,
+        depth: depth,
+        anc_mask: anc_mask,
+        cand_k: cand_k,
+        q_probs: q_probs,
+        q_ids: q_ids,
+        q_dist: q_dist,
+        top_k: k,
+    }
+}
+
+/// Internal GPU draft forward pass returning `(top_ids [n_draft * K], scores [n_draft * K * K])`.
+priv fn DFlash.propose_scores(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
     let c = df.config
     let t = c.block_size
     let n_draft = df.n_draft
@@ -633,7 +963,7 @@ pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, tar
     df.tok_buf.write(0, df.io)?
 
     let e = df.g.begin()?
-    // Fuse any deferred context ingestion from the previous verify_block into this command buffer!
+    // Fuse any deferred context ingestion from the previous verify into this command buffer!
     if df.pending_n > 0 {
         df.enc_ingest_ctx(e, df.pending_n, df.pending_start)?
         df.ctx_len = df.pending_start + df.pending_n
@@ -779,13 +1109,38 @@ pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, tar
     let sc_bytes: Vec<u8> = Vec.filled(sc_count * 4, 0u8)
     df.scores.read(0, mut sc_bytes)?
     let scs: Vec<f32> = [std.f32.from_bits(std.bytes.load_u32_le(sc_bytes, i * 4)) for i in 0u64..sc_count]
+    (ids, scs)
+}
 
+/// Runs the 5-layer DFlash-2 draft model on `[anchor, MASK, ..., MASK]` at `pos0 = df.ctx_len`
+/// and returns a linear `DraftProposal` (`[anchor, d_1, ..., d_{n_draft}]`).
+pub fn DFlash.propose(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32, sp: SampleParams, mut sm: Sampler) -> DraftProposal needs { GpuSys } fails { GpuError } {
+    let (ids, scs) = df.propose_scores(target_w, target_embd, target_out, anchor)?
+    let k = df.config.selector_top_k
     if sp.temperature <= 0.0f32 || sp.top_k == 1 {
-        let toks = select_greedy_path(anchor, n_draft, k, ids, scs)
+        let toks = select_greedy_path(anchor, df.n_draft, k, ids, scs)
         DraftProposal { tokens: toks, q_probs: [], q_ids: [], q_dist: [], top_k: k }
     } else {
-        select_stochastic_path(anchor, n_draft, k, ids, scs, sp.temperature, mut sm)
+        select_stochastic_path(anchor, df.n_draft, k, ids, scs, sp.temperature, mut sm)
     }
+}
+
+/// Runs DFlash-2 and constructs a 16-node DDTree/PRESTO draft tree (or linear chain when `df.tree_budget == 0`),
+/// coupled to shared Gumbel randomness when `sp.temperature > 0` and `sm.spec_mode` is `ZeroEntropy`/`MonotoneZE`.
+pub fn DFlash.propose_tree(mut df: DFlash, target_w: Buf, target_embd: TensorRef, target_out: TensorRef, anchor: u32, max_emit: u32, cap_avail: u32, pos0: u32, sp: SampleParams, mut sm: Sampler) -> DraftTree needs { GpuSys } fails { GpuError } {
+    let (ids, scs) = df.propose_scores(target_w, target_embd, target_out, anchor)?
+    let k = df.config.selector_top_k
+    let max_depth = if max_emit > 0 { max_emit - 1 } else { 0u32 }
+    let max_nodes = if df.tree_budget == 0 {
+        // Linear chain: cap depth to cap_avail - 1
+        if cap_avail > 0 && cap_avail - 1 < max_depth { max_depth = cap_avail - 1 }
+        0u32
+    } else {
+        let req = if df.tree_budget > 16u32 { 16u32 } else { df.tree_budget }
+        if cap_avail < req { cap_avail } else { req }
+    }
+    let eff_temp = if sp.temperature <= 0.0f32 || sp.top_k == 1 { 0.0f32 } else { sp.temperature }
+    build_draft_tree(anchor, df.n_draft, k, ids, scs, max_nodes, max_depth, eff_temp, sm.base_seed, pos0, sm.spec_mode, mut sm)
 }
 
 /// Output of one full DFlash-2 speculate + target-verify + commit cycle.
@@ -794,75 +1149,120 @@ pub struct DFlashCycleOut {
     pub emitted: Vec<u32>
     /// Next anchor token (equals `emitted[emitted.len() - 1]`).
     pub next_anchor: u32
-    /// Number of draft tokens accepted (0 ..= n_draft); total committed = 1 + n_accepted.
+    /// Number of draft tokens accepted (0 ..= max_depth); total committed = 1 + n_accepted.
     pub n_accepted: u32
     pub propose_ns: u64
     pub verify_ns: u64
     pub ingest_ns: u64
 }
 
-/// Executes one complete DFlash-2 speculate -> verify_block -> commit cycle at `pos0 = gr.prefix_len`.
-/// `max_emit` caps the cycle so `emitted.len() <= max_emit`.
+/// Executes one complete DFlash-2 DDTree/PRESTO speculate -> target verify_tree -> ZE/MZE/greedy commit cycle
+/// at `pos0 = gr.prefix_len`. `max_emit` caps the cycle so `emitted.len() <= max_emit`.
 pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, sp: SampleParams, mut sm: Sampler, ignore_eos: bool) -> DFlashCycleOut needs { GpuSys } fails { GpuError } {
     let pos0 = gr.prefix_len
+    if pos0 >= gr.cap_p || max_emit == 0 {
+        fail GpuError { message: "dflash_cycle: no remaining KV capacity at pos $pos0" }
+    }
+    let cap_avail = gr.cap_p - pos0
     let greedy = sp.temperature <= 0.0f32 || sp.top_k == 1
     let (tw, tembd, tout) = gr.target_weights()
     let t0 = std.perf.now_ns()
-    let prop = df.propose(tw, tembd, tout, anchor, sp, mut sm)?
+    let tree = df.propose_tree(tw, tembd, tout, anchor, max_emit, cap_avail, pos0, sp, mut sm)?
     let t1 = std.perf.now_ns()
 
-    let vlen_u32 = prop.tokens.len().to_u32()
-    if max_emit < vlen_u32 { vlen_u32 = max_emit }
-    if pos0 + vlen_u32 > gr.cap_p { vlen_u32 = gr.cap_p - pos0 }
-    if vlen_u32 == 0 {
-        fail GpuError { message: "dflash_cycle: no remaining KV capacity at pos $pos0" }
-    }
-    let vlen = vlen_u32.to_u64()
-    let verify_toks = prop.tokens[0..vlen]
-
-    let (am, lg) = gr.verify_block(verify_toks, df, !greedy, ignore_eos)?
+    let (am, lg) = gr.verify_tree(tree, df, !greedy, ignore_eos)?
     let t2 = std.perf.now_ns()
     let nv = gr.config.n_vocab.to_u64()
-    let k = prop.top_k.to_u64()
+    let k = tree.top_k.to_u64()
+    let n_nodes = tree.tokens.len()
 
-    let emitted: Vec<u32> = Vec.with_capacity(vlen)
+    let emitted: Vec<u32> = Vec.with_capacity(n_nodes)
+    let win_nodes: Vec<u32> = Vec.with_capacity(n_nodes)
+    win_nodes.push(0u32)
+    let cur: u64 = 0
     let n_acc: u32 = 0
     let next_tok: u32 = 0
-    let rejected = for j in 0u64..(vlen - 1) {
-        let cand = verify_toks[j + 1]
+
+    while true {
+        // Collect direct children of `cur` in topological order
+        let child_nodes: Vec<u32> = []
+        let child_tokens: Vec<u32> = []
+        for v in (cur + 1)..n_nodes {
+            if tree.parent[v] == cur.to_u32() {
+                child_nodes.push(v.to_u32())
+                child_tokens.push(tree.tokens[v])
+            }
+        }
+
         if greedy {
-            if am[j] == cand {
+            let target_tok = am[cur]
+            let matched: Option<u32> = .None
+            for ci in 0u64..child_nodes.len() {
+                if child_tokens[ci] == target_tok {
+                    matched = .Some(child_nodes[ci])
+                    break
+                }
+            }
+            if matched is .Some(cn) {
                 n_acc += 1
-                emitted.push(cand)
+                emitted.push(target_tok)
+                win_nodes.push(cn)
+                cur = cn.to_u64()
             } else {
-                next_tok = am[j]
-                break true
+                next_tok = target_tok
+                break
+            }
+        } else if !(sm.spec_mode is SpecMode.Standard) {
+            let row = lg[cur * nv..(cur + 1) * nv]
+            let dist = target_dist(row, sp)
+            let is_mze = sm.spec_mode is SpecMode.MonotoneZE
+            let abs_pos = pos0 + tree.depth[cur]
+            let (ok, cn, tok) = verify_node_ze(dist, sm.base_seed, abs_pos, is_mze, child_nodes, child_tokens)
+            if ok {
+                n_acc += 1
+                emitted.push(tok)
+                win_nodes.push(cn)
+                cur = cn.to_u64()
+            } else {
+                next_tok = tok
+                break
             }
         } else {
-            let row = lg[j * nv..(j + 1) * nv]
-            let qids = prop.q_ids[j * k..(j + 1) * k]
-            let qprobs = prop.q_dist[j * k..(j + 1) * k]
-            let (ok, corr) = sm.speculative_verify(cand, prop.q_probs[j], qids, qprobs, row, sp)
+            // Standard lossless rejection sampling (works on linear chain or primary child)
+            let row = lg[cur * nv..(cur + 1) * nv]
+            if child_nodes.is_empty() {
+                next_tok = sm.sample(row, sp)
+                break
+            }
+            let cn = child_nodes[0]
+            let cand = child_tokens[0]
+            let qids = tree.q_ids[cur * k..(cur + 1) * k]
+            let qprobs = tree.q_dist[cur * k..(cur + 1) * k]
+            let (ok, corr) = sm.speculative_verify(cand, tree.q_probs[cn.to_u64()], qids, qprobs, row, sp)
             if ok {
                 n_acc += 1
                 emitted.push(cand)
+                win_nodes.push(cn)
+                cur = cn.to_u64()
             } else {
                 next_tok = corr
-                break true
+                break
             }
-        }
-    } else {
-        false
-    }
-
-    if !rejected {
-        next_tok = if greedy {
-            am[vlen - 1]
-        } else {
-            sm.sample(lg[(vlen - 1) * nv..vlen * nv], sp)
         }
     }
     emitted.push(next_tok)
+
+    // If the winning path took any side branch (`win_nodes[j] != j`), compact target KV & tap_buf in-place!
+    let need_compact = for j in 0u64..win_nodes.len() {
+        if win_nodes[j] != j.to_u32() { break true }
+    } else {
+        false
+    }
+    let t3 = std.perf.now_ns()
+    if need_compact {
+        gr.compact_tree_path(df, pos0, win_nodes)?
+    }
+    let t4 = std.perf.now_ns()
 
     let committed = 1u32 + n_acc
     gr.prefix_len = pos0 + committed
@@ -875,7 +1275,7 @@ pub fn dflash_cycle(mut gr: Graph, mut df: DFlash, anchor: u32, max_emit: u32, s
         next_anchor: next_tok,
         n_accepted: n_acc,
         propose_ns: t1 - t0,
-        verify_ns: t2 - t1,
+        verify_ns: (t2 - t1) + (t4 - t3),
         ingest_ns: 0,
     }
 }
@@ -961,4 +1361,52 @@ test "DFlash2 select_stochastic_path returns valid tokens and probabilities" {
     assert prop.q_probs.len() == 2
     assert prop.q_probs[0] > 0.0f32 && prop.q_probs[0] <= 1.0f32
     assert prop.q_probs[1] > 0.0f32 && prop.q_probs[1] <= 1.0f32
+}
+
+test "DDTree build_draft_tree maintains topological order, ancestor masks, and branches on uncertain steps" {
+    // 2 draft steps, K=2: step 0 has near-tie (2.0 vs 1.9), step 1 has clear winners for both prev_k=0 and prev_k=1
+    let top_ids = [10u32, 20, 30, 40]
+    let scores = [
+        // s=0, prev=0; s=0, prev=1
+        2.0f32, 1.9, 0.0, 0.0,
+        // s=1, prev=0 (prefers 30); s=1, prev=1 (prefers 40)
+        5.0, 0.0, 0.0, 5.0,
+    ]
+    let sm = Sampler.new(42)
+    let tree = build_draft_tree(7u32, 2, 2, top_ids, scores, 5, 2, 0.0f32, 42, 0, SpecMode.ZeroEntropy, mut sm)
+    assert tree.tokens.len() == 5
+    assert tree.tokens[0] == 7 && tree.depth[0] == 0 && tree.anc_mask[0] == 1
+    assert tree.is_branching()
+    // Verify topological order and ancestor mask consistency for every node
+    for i in 1u64..tree.tokens.len() {
+        let p = tree.parent[i]
+        assert p < i.to_u32()
+        assert tree.depth[i] == tree.depth[p.to_u64()] + 1
+        assert tree.anc_mask[i] == (tree.anc_mask[p.to_u64()] | (1u32 << i.to_u32()))
+        // Root bit 0 and self bit i are always set
+        assert (tree.anc_mask[i] & 1u32) == 1u32
+        assert ((tree.anc_mask[i] >> i.to_u32()) & 1u32) == 1u32
+    }
+    // Verify both step-0 branches (10 and 20) were included as children of root 0
+    let saw10 = false
+    let saw20 = false
+    for i in 1u64..tree.tokens.len() {
+        if tree.parent[i] == 0 && tree.tokens[i] == 10 { saw10 = true }
+        if tree.parent[i] == 0 && tree.tokens[i] == 20 { saw20 = true }
+    }
+    assert saw10 && saw20
+}
+
+test "DDTree build_draft_tree deduplicates sibling tokens and respects linear mode" {
+    let top_ids = [10u32, 10, 30, 40]
+    let scores = [
+        3.0f32, 2.5, 0.0, 0.0,
+        4.0, 1.0, 1.0, 4.0,
+    ]
+    let sm = Sampler.new(7)
+    let tree = build_draft_tree(5u32, 2, 2, top_ids, scores, 8, 2, 0.0f32, 7, 10, SpecMode.ZeroEntropy, mut sm)
+    // Root 0 can only have ONE child with token 10 (deduped), plus up to 2 children at depth 2 -> 4 nodes total
+    assert tree.tokens.len() == 4
+    let lin = build_draft_tree(5u32, 2, 2, top_ids, scores, 0, 2, 0.0f32, 7, 10, SpecMode.ZeroEntropy, mut sm)
+    assert lin.tokens.len() == 3 && !lin.is_branching()
 }

@@ -7,6 +7,8 @@ pub struct AttnTailPipes {
     priv tail_q4: Pipe
     priv prefill_swa: Pipe
     priv prefill_q4: Pipe
+    priv verify_tree_swa: Pipe
+    priv verify_tree_q4: Pipe
 }
 
 priv const ATTN_TAIL_THREADS: u32 = 128
@@ -18,6 +20,8 @@ pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fa
         tail_q4: g.pipeline("attn_tail_q4_b${s.rows}_rq${ATTN_RQ}_d${s.head_dim}", c)?,
         prefill_swa: g.pipeline("attn_prefill_swa_rq${ATTN_RQ}_d${s.head_dim}", c)?,
         prefill_q4: g.pipeline("attn_prefill_q4_rq${ATTN_RQ}_d${s.head_dim}", c)?,
+        verify_tree_swa: g.pipeline("attn_verify_tree_swa_rq${ATTN_RQ}_d${s.head_dim}", c)?,
+        verify_tree_q4: g.pipeline("attn_verify_tree_q4_rq${ATTN_RQ}_d${s.head_dim}", c)?,
     }
 }
 
@@ -71,4 +75,33 @@ pub fn AttnTailPipes.enc_prefill_q4(p: AttnTailPipes, e: Enc, s: Shape, a: AttnP
     e.params(4, a.words())?
     e.params(5, [n])?
     e.dispatch([gx, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
+}
+
+/// Tree-masked SWA FP16 ring verification attention for `n` (1..=16) DDTree nodes.
+/// `tree_meta` has 33 u32s: `[n, depth[0..16], anc_mask[0..16]]`.
+pub fn AttnTailPipes.enc_verify_tree_swa(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32, tree_meta: [u32]) needs { GpuSys } fails { GpuError } {
+    if n == 0 { return }
+    let gx = s.heads / ATTN_RQ
+    e.pipe(p.verify_tree_swa)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, a.words())?
+    e.params(5, tree_meta)?
+    e.dispatch([gx, n, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
+}
+
+/// Tree-masked Global INT4 verification attention for `n` (1..=16) DDTree nodes.
+pub fn AttnTailPipes.enc_verify_tree_q4(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32, tree_meta: [u32]) needs { GpuSys } fails { GpuError } {
+    if n == 0 { return }
+    let gx = s.heads / ATTN_RQ
+    e.pipe(p.verify_tree_q4)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, a.words())?
+    e.params(5, tree_meta)?
+    e.dispatch([gx, n, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
 }

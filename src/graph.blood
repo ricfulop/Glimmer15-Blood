@@ -272,6 +272,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
 
 /// Releases all Metal buffers owned by this Graph (does not release the shared Model weight buffer).
 pub fn Graph.release(gr: Graph) needs { GpuSys } {
+    gr.mm_pre.release()
     gr.g.unresident(gr.residency)
     gr.g.unresident(gr.q4_residency)
     for b in [
@@ -626,26 +627,44 @@ pub fn Graph.prefill_embds_tap(mut gr: Graph, embds: [f32], mut df: DFlash) need
     }
 }
 
-/// Muse Glimmer 1.5 FFN half of layer `li` for `n` rows using fast small-batch `df.mat`.
+/// Muse Glimmer 1.5 FFN half of layer `li` for `n` rows using exact FP32 `df.mat_target`.
 /// Expects `gr.xn` already pre-normed with `ly.ffn_norm`, and fuses `post_ffw_norm` + `next_norm` into `gr.xn`!
 priv fn Graph.enc_ffn_fast(gr: Graph, e: Enc, df: DFlash, li: u64, n: u32, next_norm: u64) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let ly = gr.layers[li]
-    df.mat(e, gr.w, ly.ffn_gate, at(gr.xn, 0), at(gr.gate, 0), n)?
-    df.mat(e, gr.w, ly.ffn_up, at(gr.xn, 0), at(gr.up, 0), n)?
+    df.mat_target(e, gr.w, ly.ffn_gate, at(gr.xn, 0), at(gr.gate, 0), n)?
+    df.mat_target(e, gr.w, ly.ffn_up, at(gr.xn, 0), at(gr.up, 0), n)?
     e.barrier()?
     gr.ops.enc_swiglu(e, at(gr.gate, 0), at(gr.up, 0), at(gr.act, 0), n * c.n_ff)?
     e.barrier()?
-    df.mat(e, gr.w, ly.ffn_down, at(gr.act, 0), at(gr.o, 0), n)?
+    df.mat_target(e, gr.w, ly.ffn_down, at(gr.act, 0), at(gr.o, 0), n)?
     e.barrier()?
     gr.ops.enc_post_norm_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_ffw_norm.off), at(gr.w, next_norm), at(gr.xn, 0), n, c.n_embd, c.post_norm_eps, c.norm_eps)?
     e.barrier()?
 }
 
-/// Fast causal verification forward pass for `n` (`1..=16`) tokens using `df.mat` (r1/r8/r16 decode GEMMs)
-/// and Metal KDA fused `post_norm_add_rms_norm`, leaving final output-normed hidden states in `gr.xn`
-/// ready for `lm_head`.
-priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) needs { GpuSys } fails { GpuError } {
+/// Uploads DDTree node tokens, logical RoPE positions (`pos0 + depth[i]`), and temporary KV storage slots (`pos0 + i`).
+priv fn Graph.put_tree(mut gr: Graph, tokens: [u32], depths: [u32], pos0: u32) needs { GpuSys } fails { GpuError } {
+    let n = tokens.len()
+    let c = gr.config
+    let tok_bytes = kv_q4_tok_bytes(c.head_dim)
+    gr.io.clear()
+    for t in tokens { gr.io.push_u32_le(t) }
+    gr.tokens.write(0, gr.io)?
+    gr.io.clear()
+    for i in 0u64..n { gr.io.push_u32_le(pos0 + depths[i]) }
+    gr.pos.write(0, gr.io)?
+    gr.io.clear()
+    for i in 0u64..n { gr.io.push_u32_le(((pos0 + i.to_u32()) % gr.cap_p_swa) * c.head_dim) }
+    gr.row_base_swa.write(0, gr.io)?
+    gr.io.clear()
+    for i in 0u64..n { gr.io.push_u32_le((pos0 + i.to_u32()) * tok_bytes) }
+    gr.row_base_q4.write(0, gr.io)?
+}
+
+/// Fast verification forward pass for `n` (`1..=16`) linear or DDTree tokens using exact FP32 `df.mat_target`
+/// (`r1`/`r8`/`r16`) and Metal KDA fused `post_norm_add_rms_norm`, leaving output-normed hidden states in `gr.xn`.
+priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32, is_tree: bool, tree_meta: [u32]) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let s = gr.shape
     let hd = c.heads * c.head_dim
@@ -681,10 +700,10 @@ priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) 
         }
         let ly = gr.layers[li]
         let inv_f = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq_global }
-        df.mat(e, gr.w, ly.attn_q, at(gr.xn, 0), at(gr.q, 0), n)?
-        df.mat(e, gr.w, ly.attn_k, at(gr.xn, 0), at(gr.k, 0), n)?
-        df.mat(e, gr.w, ly.attn_v, at(gr.xn, 0), at(gr.v, 0), n)?
-        df.mat(e, gr.w, ly.attn_gate, at(gr.xn, 0), at(gr.att_gate, 0), n)?
+        df.mat_target(e, gr.w, ly.attn_q, at(gr.xn, 0), at(gr.q, 0), n)?
+        df.mat_target(e, gr.w, ly.attn_k, at(gr.xn, 0), at(gr.k, 0), n)?
+        df.mat_target(e, gr.w, ly.attn_v, at(gr.xn, 0), at(gr.v, 0), n)?
+        df.mat_target(e, gr.w, ly.attn_gate, at(gr.xn, 0), at(gr.att_gate, 0), n)?
         e.barrier()?
         gr.ops.enc_qk_rms_norm(e, at(gr.q, 0), at(gr.w, ly.attn_q_norm.off), n, c.heads, c.head_dim, c.norm_eps)?
         gr.ops.enc_qk_rms_norm(e, at(gr.k, 0), at(gr.w, ly.attn_k_norm.off), n, c.kv_heads, c.head_dim, c.norm_eps)?
@@ -695,18 +714,26 @@ priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) 
             gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k_swa, kv_off), at(gr.shared_v_swa, kv_off),
                 at(inv_f, 0), at(gr.pos, 0), at(gr.row_base_swa, 0), n, gr.cap_p_swa * c.head_dim)?
             e.barrier()?
-            gr.tail.enc_prefill_swa(e, s, a_swa, at(gr.qr, 0), at(gr.shared_k_swa, kv_off), at(gr.shared_v_swa, kv_off), at(gr.att, 0), n)?
+            if is_tree {
+                gr.tail.enc_verify_tree_swa(e, s, a_swa, at(gr.qr, 0), at(gr.shared_k_swa, kv_off), at(gr.shared_v_swa, kv_off), at(gr.att, 0), n, tree_meta)?
+            } else {
+                gr.tail.enc_prefill_swa(e, s, a_swa, at(gr.qr, 0), at(gr.shared_k_swa, kv_off), at(gr.shared_v_swa, kv_off), at(gr.att, 0), n)?
+            }
         } else {
             let kv_off = ly.kv_slot.to_u64() * q4_layer_bytes
             gr.ops.enc_kv_store_q4(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k_q4, kv_off), at(gr.shared_v_q4, kv_off),
                 at(inv_f, 0), at(gr.pos, 0), at(gr.row_base_q4, 0), n, gr.alloc_p_q4 * tok_bytes)?
             e.barrier()?
-            gr.tail.enc_prefill_q4(e, s, a_q4, at(gr.qr, 0), at(gr.shared_k_q4, kv_off), at(gr.shared_v_q4, kv_off), at(gr.att, 0), n)?
+            if is_tree {
+                gr.tail.enc_verify_tree_q4(e, s, a_q4, at(gr.qr, 0), at(gr.shared_k_q4, kv_off), at(gr.shared_v_q4, kv_off), at(gr.att, 0), n, tree_meta)?
+            } else {
+                gr.tail.enc_prefill_q4(e, s, a_q4, at(gr.qr, 0), at(gr.shared_k_q4, kv_off), at(gr.shared_v_q4, kv_off), at(gr.att, 0), n)?
+            }
         }
         e.barrier()?
         gr.ops.enc_mul_sigmoid(e, at(gr.att, 0), at(gr.att_gate, 0), n * hd)?
         e.barrier()?
-        df.mat(e, gr.w, ly.attn_output, at(gr.att, 0), at(gr.o, 0), n)?
+        df.mat_target(e, gr.w, ly.attn_output, at(gr.att, 0), at(gr.o, 0), n)?
         e.barrier()?
         gr.ops.enc_post_norm_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.post_attention_norm.off), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.post_norm_eps, c.norm_eps)?
         e.barrier()?
@@ -715,7 +742,7 @@ priv fn Graph.enc_verify_fast(gr: Graph, e: Enc, df: DFlash, n: u32, pos0: u32) 
     }
 }
 
-/// Runs a causal verification block of `n` (`1..=16`) tokens at `pos0 = gr.prefix_len` through the
+/// Runs a causal verification block of `n` (`1..=16`) linear tokens at `pos0 = gr.prefix_len` through the
 /// 30B target model, tapping hidden states into `df.tap_buf` and returning `(argmax_ids, all_logits)`.
 /// Does NOT advance `gr.prefix_len` or `df.ctx_len` so the caller commits only the accepted prefix.
 pub fn Graph.verify_block(mut gr: Graph, tokens: [u32], df: DFlash, need_logits: bool, ignore_eos: bool) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
@@ -731,9 +758,10 @@ pub fn Graph.verify_block(mut gr: Graph, tokens: [u32], df: DFlash, need_logits:
     let c = gr.config
     gr.put_prefill(tokens, pos0)?
     let e = gr.g.begin()?
-    gr.enc_verify_fast(e, df, n, pos0)?
+    let empty_meta: Vec<u32> = []
+    gr.enc_verify_fast(e, df, n, pos0, false, empty_meta)?
     // gr.xn already holds output_norm(gr.x) fused into the final layer's post_ffw_norm!
-    df.mat(e, gr.w, gr.output, at(gr.xn, 0), at(df.verify_logits, 0), n)?
+    df.mat_target(e, gr.w, gr.output, at(gr.xn, 0), at(df.verify_logits, 0), n)?
     e.barrier()?
     gr.ops.enc_scale_softcap(e, at(df.verify_logits, 0), n * c.n_vocab, c.logit_scale, c.logit_softcap)?
     e.barrier()?
@@ -770,6 +798,122 @@ pub fn Graph.verify_block(mut gr: Graph, tokens: [u32], df: DFlash, need_logits:
         []
     }
     (argmax_ids, logits)
+}
+
+/// Runs a tree-masked (or linear) DDTree verification pass of up to 16 nodes at `pos0 = gr.prefix_len`.
+/// Each node `i` receives RoPE position `pos0 + tree.depth[i]` and attends only to `0..pos0` + its tree ancestors.
+pub fn Graph.verify_tree(mut gr: Graph, tree: DraftTree, df: DFlash, need_logits: bool, ignore_eos: bool) -> (Vec<u32>, Vec<f32>) needs { GpuSys } fails { GpuError } {
+    if !tree.is_branching() {
+        return gr.verify_block(tree.tokens, df, need_logits, ignore_eos)?
+    }
+    let n = tree.tokens.len().to_u32()
+    if n == 0 || n > df.config.block_size {
+        fail GpuError { message: "verify_tree takes 1 to ${df.config.block_size} nodes, got $n" }
+    }
+    let pos0 = gr.prefix_len
+    if pos0 + n > gr.cap_p {
+        fail GpuError { message: "verify_tree overflows shared cache ($pos0 + $n > ${gr.cap_p})" }
+    }
+    gr.ensure_q4_capacity(pos0 + n)?
+    let c = gr.config
+    gr.put_tree(tree.tokens, tree.depth, pos0)?
+
+    // Pack tree_meta[33]: [n, depth[0..16], anc_mask[0..16]]
+    let meta: Vec<u32> = Vec.filled(33u64, 0u32)
+    meta[0] = n
+    for i in 0u64..tree.tokens.len() {
+        meta[1 + i] = tree.depth[i]
+        meta[17 + i] = tree.anc_mask[i]
+    }
+
+    let e = gr.g.begin()?
+    gr.enc_verify_fast(e, df, n, pos0, true, meta)?
+    df.mat_target(e, gr.w, gr.output, at(gr.xn, 0), at(df.verify_logits, 0), n)?
+    e.barrier()?
+    gr.ops.enc_scale_softcap(e, at(df.verify_logits, 0), n * c.n_vocab, c.logit_scale, c.logit_softcap)?
+    e.barrier()?
+    gr.ops.enc_argmax(e, at(df.verify_logits, 0), at(df.verify_argmax, 0), n, c.n_vocab)?
+    gr.finish(e)?
+
+    gr.io.clear()
+    for _i in 0u32..n { gr.io.push_u32_le(0) }
+    df.verify_argmax.read(0, mut gr.io)?
+    let argmax_ids: Vec<u32> = [std.bytes.load_u32_le(gr.io, i.to_u64() * 4) for i in 0u32..n]
+
+    let nv = c.n_vocab.to_u64()
+    if ignore_eos && !need_logits {
+        for r in 0u64..argmax_ids.len() {
+            if is_eog(c, argmax_ids[r]) {
+                let row = read_f32(df.verify_logits, r * nv * 4, nv)?
+                let best: u32 = 0
+                let best_v = std.f32.from_bits(0xFF800000u32)
+                for t in 0u64..nv {
+                    let id = t.to_u32()
+                    if !is_eog(c, id) && row[t] > best_v {
+                        best = id
+                        best_v = row[t]
+                    }
+                }
+                argmax_ids[r] = best
+            }
+        }
+    }
+
+    let logits: Vec<f32> = if need_logits {
+        read_f32(df.verify_logits, 0, n.to_u64() * nv)?
+    } else {
+        []
+    }
+    (argmax_ids, logits)
+}
+
+/// Compacts accepted DDTree path slots `pos0 + win_nodes[k]` -> contiguous `pos0 + k` in-place
+/// across SWA FP16 KV, Global INT4 KV, and DFlash `tap_buf` in a single tiny GPU command buffer.
+pub fn Graph.compact_tree_path(gr: Graph, df: DFlash, pos0: u32, win_nodes: [u32]) needs { GpuSys } fails { GpuError } {
+    let committed = win_nodes.len().to_u32()
+    if committed == 0 || committed > 16u32 { return }
+    let c = gr.config
+    let e = gr.g.begin()?
+
+    if c.n_swa_layers > 0 {
+        let p_swa: Vec<u32> = Vec.filled(20u64, 0u32)
+        p_swa[0] = pos0
+        p_swa[1] = gr.cap_p_swa
+        p_swa[2] = c.head_dim
+        p_swa[3] = committed
+        for k in 0u64..win_nodes.len() { p_swa[4 + k] = win_nodes[k] }
+        e.pipe(df.pipes.compact_kv_swa)?
+        e.buf(0, gr.shared_k_swa, 0)?
+        e.buf(1, gr.shared_v_swa, 0)?
+        e.params(2, p_swa)?
+        e.dispatch([c.n_swa_layers * c.kv_heads, 1u32, 1u32], [c.head_dim, 1u32, 1u32])?
+    }
+    if c.n_global_layers > 0 {
+        let tok_words = kv_q4_tok_bytes(c.head_dim) / 4u32
+        let p_q4: Vec<u32> = Vec.filled(20u64, 0u32)
+        p_q4[0] = pos0
+        p_q4[1] = gr.alloc_p_q4
+        p_q4[2] = tok_words
+        p_q4[3] = committed
+        for k in 0u64..win_nodes.len() { p_q4[4 + k] = win_nodes[k] }
+        e.pipe(df.pipes.compact_kv_q4)?
+        e.buf(0, gr.shared_k_q4, 0)?
+        e.buf(1, gr.shared_v_q4, 0)?
+        e.params(2, p_q4)?
+        e.dispatch([c.n_global_layers * c.kv_heads, 1u32, 1u32], [tok_words, 1u32, 1u32])?
+    }
+    let row_stride = df.target_layers.len().to_u32() * c.n_embd
+    let p_tap: Vec<u32> = Vec.filled(18u64, 0u32)
+    p_tap[0] = row_stride
+    p_tap[1] = committed
+    for k in 0u64..win_nodes.len() { p_tap[2 + k] = win_nodes[k] }
+    e.pipe(df.pipes.compact_tap)?
+    e.buf(0, df.tap_buf, 0)?
+    e.params(1, p_tap)?
+    e.dispatch([(row_stride + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+
+    e.submit()?
+    let _span = e.wait()?
 }
 
 /// Writes decode inputs for `gr.rows` rows. Idle rows copy row 0.

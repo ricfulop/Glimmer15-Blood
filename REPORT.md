@@ -168,3 +168,31 @@ We applied the Kernel Design Agents (KDA) methodology natively in **Blood + Appl
 - **256-Element Super-Block K-Split on `r8`:** Created a `23%` simdgroup load imbalance on `n_in=6656` (`26` super-blocks across `8` SGs -> `3` vs. `4` super-blocks/SG). Restored exact 32-elem K-split (`208 / 8 = 26.0` blocks/SG).
 - **Bit-Shift/XOR IQ Sign Extraction & Manual 4x Pointer Hoisting:** Slower than Apple GPU's native 1-cycle `select` and increased register/I-cache pressure inside `IQ3_S`/`IQ2_S` decode loops; reverted.
 
+---
+
+## 6. Metal 4 Neural Accelerators (`BaseRT-M5`) & 16-Node DDTree + Zero-Entropy (`ZE`/`MZE`) Pass
+
+Building on the Metal KDA kernel suite (`c317937`), we implemented two additional research-backed upgrades directly in Blood + Metal:
+
+### A. Metal 4 Neural Accelerators (`BaseRT-M5`, arXiv:2607.19438)
+- **Hardware Detection & Forward Compatibility (`src/metal_bridge.m`, `src/metal.blood`):** Queries `[device supportsFamily:MTLGPUFamilyApple10]` on macOS 26+ (true on M5/Apple10 and M6/Apple11+, false on M1–M4) and compiles shaders with `MTLLanguageVersion4_0` + `GLIMMER_METAL4_NAX=1`, falling back automatically to Metal 3.2 on M1–M4 or when `GLIMMER_DISABLE_METAL4=1` is set.
+- **SLC-Striped Dequant-Once + `mpp::tensor_ops::matmul2d` (`src/kernels/matmul_pre.metal`, `src/enc_matmul_pre.blood`):** For `n_rows >= 64` (30B prefill and 1.1B ViT-G/14 vision), casts activations once to FP16 (`cast_f32_to_f16`), dequantizes each weight stripe once across all 15 GGML formats (`dequant_f16_*`) into L2/SLC-resident FP16 staging buffers (`56 MB` W / `36 MB` X on 24 GB+ Macs; `32 MB` / `20 MB` on 16 GB Macs), and runs `nax_mm_f16_64x64` (`execution_simdgroups<4>`, `0 B` threadgroup memory, FP16 inputs -> FP32 accumulation).
+
+### B. 16-Node DDTree/PRESTO Draft Tree + Zero-Entropy Verification (arXiv:2604.12989, 2607.22634, 2612.25280)
+- **Confidence-Adaptive 16-Node Tree (`src/dflash.blood`):** Replaces the 7-token linear draft with a 16-node tree (`--dflash-tree 16`, `--dflash-draft 15`, works on all Apple Silicon Macs M1–M6): a primary chain plus confidence-triggered top-2 forks at uncertain positions (`gap < threshold`), with exact depth and 16-bit ancestor bitmask metadata.
+- **Bitmask Tree Verification & In-Place GPU KV Compaction (`src/kernels/attn_tail.metal`, `src/kernels/dflash.metal`, `src/graph.blood`):** Added `attn_verify_tree_swa_fp16` and `attn_verify_tree_q4` so each draft node attends only to `0..pos0` plus its bitmask ancestors at RoPE position `pos0 + depth[i]`, followed by single-command-buffer in-place compaction (`compact_kv_swa`, `compact_kv_q4`, `compact_tap`) whenever a side branch wins.
+- **Zero-Entropy (`ZE` / `MZE`) Speculative Verification (`src/sampling.blood`):** Adds `--spec-mode ze` (default, lossless optimal transport coupling preserving the exact target distribution and 128/128 exact greedy parity), `--spec-mode mze` (maximum-efficiency stochastic acceptance), and `--spec-mode std` (classic rejection sampling).
+
+### C. Measured Improvements vs. Prior KDA Baseline (`c317937`, Apple M5 Max)
+
+| Benchmark | Prior Baseline (`c317937`) | New (Metal 4 NAX + DDTree-16 + ZE/MZE) | Speedup / Verification |
+|---|---:|---:|---|
+| **Prefill GEMM `M=512` (`blk0.attn_q` Q4_K)** | `8.05 ms` (`3.47 TFLOP/s`) | **`2.17 ms` (`12.86 TFLOP/s`)** | **`3.71x`** (`rel_err = 3.04e-4`) |
+| **Prefill GEMM `M=512` (`blk0.ffn_down` IQ3_S)** | `44.74 ms` (`3.04 TFLOP/s`) | **`12.47 ms` (`10.92 TFLOP/s`)** | **`3.59x`** (`rel_err = 2.74e-4`) |
+| **End-to-End 1K Prefill (`1,262` tokens)** | `18.67 s` (`67.6 tok/s`) | **`7.45 s` (`169.4 tok/s`)** | **`2.50x`** (`0.000e+00` deterministic) |
+| **ViT-G/14 Vision Encode (`560x560` -> `400` toks)** | `2,813.1 ms` | **`2,214.8 ms`** | **`1.27x`** (`-598 ms`, `0 B` leak) |
+| **Greedy Decode — General Prompt (`128` tok)** | `18.31 tok/s` (`mean_acc = 6.68`) | **`22.97 tok/s` (`mean_acc = 10.58`)** | **`+25.5%`** vs. DF7 (**`3.52x`** vs. `r1`), **`128/128` exact** |
+| **Greedy Decode — Code Prompt (`128` tok)** | `16.81 tok/s` (`mean_acc = 5.77`) | **`26.07 tok/s` (`mean_acc = 10.58`)** | **`+55.1%`** vs. DF7 (**`3.79x`** vs. `r1`), **`128/128` exact** |
+| **Stochastic `T=0.7` — Code Prompt (`128` tok)** | `15.92 tok/s` (`std`, `mean_acc = 5.08`) | **`28.07 tok/s` (`mze`, `mean_acc = 10.58`)** | **`1.76x`** vs. `std` DF7 (**`4.07x`** vs. `r1`) |
+| **Full Regression & Contract Gates** | `38/38` tests | `blood check`, `blood lint`, **`41/41` tests**, `selfcheck` (M4 ON/OFF), `kda-bench`, `--save/load-prefix` (32/32 exact), `agents`, `rlm --dflash`, 3x concurrent SSE + prefix-LRU, `verify_live.py` | **ALL PASSED** |
+

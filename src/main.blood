@@ -18,9 +18,12 @@ priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
     let s16 = Shape { rows: 16, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
     let _mm16h = MatmulPipes.open_r16h(g, s16)?
     let s1 = Shape { rows: 1, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
+    let _tail = AttnTailPipes.open(g, s1)?
+    let dfp = DFlashPipes.open(g, s16)?
+    dfp.release()
     let mp = MatmulPrePipes.open(g, s1)?
     mp.release()
-    std.sys.Stdio.eprintln("shaders ok (15 quant types x r1/r8/r16/r16h/prefill), max buffer ${g.info(0)}, page size ${g.info(5)}")
+    std.sys.Stdio.eprintln("shaders ok (15 quant types x r1/r8/r16/r16h/prefill + DDTree/compact, apple10=${g.has_apple10()}, metal4_nax=${g.has_metal4_nax()}), max buffer ${g.info(0)}, page size ${g.info(5)}")
 }
 
 priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
@@ -124,9 +127,9 @@ priv fn debug_logits(model: str, ids_json: str) needs { GpuSys, std.sys.Stdio } 
     out(s)?
 }
 
-/// Greedy decoding of up to `n` tokens after the prompt in `file`.
-/// When `dflash_path` is non-empty, runs DFlash-2 block-parallel speculative decoding.
-priv fn generate(model: str, file: str, n: u32, ignore_eos: bool, json: bool, save_prefix: str, load_prefix: str, max_prefix_opt: u32, max_tail_opt: u32, dflash_path: str, dflash_draft: u32) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+/// Decoding of up to `n` tokens after the prompt in `file`.
+/// When `dflash_path` is non-empty, runs DFlash-2 DDTree/PRESTO + Zero Entropy speculative decoding.
+priv fn generate(model: str, file: str, n: u32, ignore_eos: bool, json: bool, save_prefix: str, load_prefix: str, max_prefix_opt: u32, max_tail_opt: u32, dflash_path: str, dflash_draft: u32, dflash_tree: u32, temp: f32, seed: u64, spec_mode: SpecMode) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     let g = Gpu.open()?
     let m = Model.open(g, model)?
     let tok = Tokenizer.from_head(m.head)?
@@ -141,29 +144,34 @@ priv fn generate(model: str, file: str, n: u32, ignore_eos: bool, json: bool, sa
     let cap_p = if max_prefix_opt > min_cap_p { max_prefix_opt } else { min_cap_p }
     let cap_t = if use_df { 16u32 } else if max_tail_opt > n + 1 { max_tail_opt } else { n + 1 }
     let gr = Graph.open(g, m, cap_p, cap_t, 1)?
+    defer gr.release()
+
+    let sp = if temp <= 0.0f32 { SampleParams.greedy() } else { SampleParams { temperature: temp, top_p: 0.95f32, top_k: 40u32 } }
+    let greedy = sp.temperature <= 0.0f32 || sp.top_k == 1
+    let sm = Sampler.with_mode(seed, spec_mode)
 
     if use_df {
         let df = DFlash.open(g, dflash_path, m.config, dflash_draft)?
+        df.tree_budget = dflash_tree
         defer df.release()
         let t0 = std.perf.now_ns()
         if np > 1 {
             gr.prefill_tap(ids[0..np - 1], mut df)?
         }
-        let (am0, _lg0) = gr.verify_block([ids[np - 1]], df, false, ignore_eos)?
+        let anchor_pos = gr.prefix_len
+        let (am0, lg0) = gr.verify_block([ids[np - 1]], df, !greedy, ignore_eos)?
         gr.prefix_len += 1
         df.ingest_ctx(1, (np - 1).to_u32())?
         let t1 = std.perf.now_ns()
 
         let generated: Vec<u32> = []
         let dec = Utf8Decoder.new()
-        let sm = Sampler.new(1)
-        let sp = SampleParams.greedy()
         let cycles: u64 = 0
         let total_emitted: u64 = 0
         let sum_prop_ns: u64 = 0
         let sum_ver_ns: u64 = 0
         let sum_ing_ns: u64 = 0
-        let anchor = am0[0]
+        let anchor = if greedy { am0[0] } else { sm.sample_at_pos(lg0, sp, anchor_pos) }
         if n > 0 && (ignore_eos || !is_eog(m.config, anchor)) {
             generated.push(anchor)
             if !json { out(dec.push(tok.token_bytes(anchor)))? }
@@ -190,7 +198,7 @@ priv fn generate(model: str, file: str, n: u32, ignore_eos: bool, json: bool, sa
         let t2 = std.perf.now_ns()
         let mean_acc = if cycles > 0 { total_emitted.to_f64() / cycles.to_f64() } else { 0.0 }
         if json {
-            out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}, \"propose_ms\": ${ms(sum_prop_ns)}, \"verify_ms\": ${ms(sum_ver_ns)}, \"ingest_ms\": ${ms(sum_ing_ns)}, \"dflash_cycles\": $cycles, \"dflash_draft\": ${df.n_draft}, \"mean_accept\": $mean_acc, \"cap_p\": $cap_p, \"cap_t\": $cap_t, \"kv_bytes\": ${gr.kv_bytes() + df.kv_bytes()}, \"gpu_alloc\": ${g.info(2)}}\n")?
+            out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}, \"propose_ms\": ${ms(sum_prop_ns)}, \"verify_ms\": ${ms(sum_ver_ns)}, \"ingest_ms\": ${ms(sum_ing_ns)}, \"dflash_cycles\": $cycles, \"dflash_draft\": ${df.n_draft}, \"dflash_tree\": ${df.tree_budget}, \"spec_mode\": \"${spec_mode.name()}\", \"mean_accept\": $mean_acc, \"cap_p\": $cap_p, \"cap_t\": $cap_t, \"kv_bytes\": ${gr.kv_bytes() + df.kv_bytes()}, \"gpu_alloc\": ${g.info(2)}}\n")?
         } else {
             out("${dec.finish()}\n")?
         }
@@ -211,8 +219,14 @@ priv fn generate(model: str, file: str, n: u32, ignore_eos: bool, json: bool, sa
     let dec = Utf8Decoder.new()
     let cur = ids[np - 1]
     for s in 0u32..n {
-        let next = gr.decode_step_ex([cur], [gr.prefix_len + s], [s + 1], 1, ignore_eos)?
-        let t = next[0]
+        let abs_pos = gr.prefix_len + s
+        let t: u32 = if greedy {
+            let next = gr.decode_step_ex([cur], [abs_pos], [s + 1], 1, ignore_eos)?
+            next[0]
+        } else {
+            let lg = gr.decode_logits_one(cur, abs_pos, s + 1)?
+            sm.sample_at_pos(lg, sp, abs_pos)
+        }
         if !ignore_eos && is_eog(m.config, t) { break }
         generated.push(t)
         if !json { out(dec.push(tok.token_bytes(t)))? }
@@ -220,21 +234,25 @@ priv fn generate(model: str, file: str, n: u32, ignore_eos: bool, json: bool, sa
     }
     let t2 = std.perf.now_ns()
     if json {
-        out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}, \"cap_p\": $cap_p, \"cap_t\": $cap_t, \"kv_bytes\": ${gr.kv_bytes()}, \"gpu_alloc\": ${g.info(2)}}\n")?
+        out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}, \"spec_mode\": \"${spec_mode.name()}\", \"cap_p\": $cap_p, \"cap_t\": $cap_t, \"kv_bytes\": ${gr.kv_bytes()}, \"gpu_alloc\": ${g.info(2)}}\n")?
     } else {
         out("${dec.finish()}\n")?
     }
 }
 
-/// Parses `MODEL --file PROMPT -n N [--ignore-eos] [--json] [--save-prefix PATH] [--load-prefix PATH] [--max-prefix N] [--max-tail N] [--dflash PATH] [--dflash-draft N]`.
+/// Parses `MODEL --file PROMPT -n N [--ignore-eos] [--json] [--save-prefix PATH] [--load-prefix PATH] [--max-prefix N] [--max-tail N] [--dflash PATH] [--dflash-draft N] [--dflash-tree N] [--temperature F] [--seed N] [--spec-mode ze|mze|standard]`.
 priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let usage = "usage: blood_cpp generate MODEL --file PROMPT -n N [--ignore-eos] [--json] [--save-prefix PATH] [--load-prefix PATH] [--max-prefix N] [--max-tail N] [--dflash PATH] [--dflash-draft N]"
+    let usage = "usage: blood_cpp generate MODEL --file PROMPT -n N [--ignore-eos] [--json] [--save-prefix PATH] [--load-prefix PATH] [--max-prefix N] [--max-tail N] [--dflash PATH] [--dflash-draft N] [--dflash-tree N] [--temperature F] [--seed N] [--spec-mode ze|mze|standard]"
     if args.len() < 2 { fail GpuError { message: usage } }
     let file: str = ""
     let save_prefix: str = ""
     let load_prefix: str = ""
     let dflash_path: str = ""
-    let dflash_draft: u32 = 7
+    let dflash_draft: u32 = 0
+    let dflash_tree: u32 = 16
+    let temp: f32 = 0.0f32
+    let seed: u64 = 42u64
+    let spec_mode = SpecMode.ZeroEntropy
     let n: u32 = 0
     let max_prefix_opt: u32 = 0
     let max_tail_opt: u32 = 0
@@ -244,10 +262,19 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
     let i: u64 = 2
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--ignore-eos" { ignore_eos = true } else if a == "--json" { json = true } else if (a == "--file" || a == "-n" || a == "--save-prefix" || a == "--load-prefix" || a == "--max-prefix" || a == "--max-tail" || a == "--dflash" || a == "--dflash-draft") && i + 1 < args.len() {
+        if a == "--ignore-eos" { ignore_eos = true } else if a == "--json" { json = true } else if (a == "--file" || a == "-n" || a == "--save-prefix" || a == "--load-prefix" || a == "--max-prefix" || a == "--max-tail" || a == "--dflash" || a == "--dflash-draft" || a == "--dflash-tree" || a == "--temperature" || a == "--seed" || a == "--spec-mode") && i + 1 < args.len() {
             let v = args[i + 1].clone()
             if a == "--file" { file = v } else if a == "--save-prefix" { save_prefix = v } else if a == "--load-prefix" { load_prefix = v } else if a == "--dflash" { dflash_path = v } else if a == "--dflash-draft" {
                 dflash_draft = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--dflash-draft wants a number, got $v" } }
+            } else if a == "--dflash-tree" {
+                dflash_tree = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--dflash-tree wants a number, got $v" } }
+            } else if a == "--temperature" {
+                let tf = std.num.parse_f64(v) catch { _ => fail GpuError { message: "--temperature wants a float, got $v" } }
+                temp = tf.to_f32()
+            } else if a == "--seed" {
+                seed = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--seed wants a u64, got $v" } }
+            } else if a == "--spec-mode" {
+                spec_mode = parse_spec_mode(v)?
             } else if a == "--max-prefix" {
                 max_prefix_opt = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--max-prefix wants a number, got $v" } }
             } else if a == "--max-tail" {
@@ -261,7 +288,8 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
         i += 1
     }
     if file == "" || !have_n { fail GpuError { message: usage } }
-    generate(args[1].clone(), file, n, ignore_eos, json, save_prefix, load_prefix, max_prefix_opt, max_tail_opt, dflash_path, dflash_draft)?
+    let eff_draft = if dflash_draft > 0 { dflash_draft } else if dflash_tree > 8 { 15u32 } else { 7u32 }
+    generate(args[1].clone(), file, n, ignore_eos, json, save_prefix, load_prefix, max_prefix_opt, max_tail_opt, dflash_path, eff_draft, dflash_tree, temp, seed, spec_mode)?
 }
 
 priv fn read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
@@ -338,13 +366,15 @@ priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio,
     agents(args[1].clone(), prefix, suffixes, n, ignore_eos, json, demo)?
 }
 
-/// Parses `MODEL [--mmproj PATH] [--dflash PATH] [--dflash-draft 7] [--model-name NAME] [--host 127.0.0.1] [--port 8000] [--max-prefix 8192] [--max-tail 2048] [--max-batch 8] [--prefix-cache-slots 8] [--prefix-cache-dir PATH]`.
+/// Parses `MODEL [--mmproj PATH] [--dflash PATH] [--dflash-draft 15] [--dflash-tree 16] [--spec-mode ze|mze|standard] [--model-name NAME] [--host 127.0.0.1] [--port 8000] [--max-prefix 8192] [--max-tail 2048] [--max-batch 8] [--prefix-cache-slots 8] [--prefix-cache-dir PATH]`.
 priv fn serve_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock } fails { GpuError } {
-    let usage = "usage: blood_cpp serve MODEL [--mmproj PATH] [--dflash PATH] [--dflash-draft 7] [--model-name NAME] [--host 127.0.0.1] [--port 8000] [--max-prefix 8192] [--max-tail 2048] [--max-batch 8] [--prefix-cache-slots 8] [--prefix-cache-dir PATH]"
+    let usage = "usage: blood_cpp serve MODEL [--mmproj PATH] [--dflash PATH] [--dflash-draft 15] [--dflash-tree 16] [--spec-mode ze|mze|standard] [--model-name NAME] [--host 127.0.0.1] [--port 8000] [--max-prefix 8192] [--max-tail 2048] [--max-batch 8] [--prefix-cache-slots 8] [--prefix-cache-dir PATH]"
     if args.len() < 2 { fail GpuError { message: usage } }
     let mmproj: str = ""
     let dflash: str = ""
-    let dflash_draft: u32 = 7
+    let dflash_draft: u32 = 0
+    let dflash_tree: u32 = 16
+    let spec_mode = SpecMode.ZeroEntropy
     let model_name: str = "muse-glimmer-1.5-30b-rlm"
     let host: str = "127.0.0.1"
     let port: u16 = 8000
@@ -362,6 +392,12 @@ priv fn serve_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sy
         else if a == "--dflash" { dflash = v }
         else if a == "--dflash-draft" {
             dflash_draft = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--dflash-draft wants a number, got $v" } }
+        }
+        else if a == "--dflash-tree" {
+            dflash_tree = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--dflash-tree wants a number, got $v" } }
+        }
+        else if a == "--spec-mode" {
+            spec_mode = parse_spec_mode(v)?
         }
         else if a == "--model-name" { model_name = v }
         else if a == "--host" { host = v }
@@ -382,11 +418,14 @@ priv fn serve_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sy
         } else { fail GpuError { message: usage } }
         i += 2
     }
+    let eff_draft = if dflash_draft > 0 { dflash_draft } else if dflash_tree > 8 { 15u32 } else { 7u32 }
     serve(ServeConfig {
         model_path: args[1].clone(),
         mmproj_path: mmproj,
         dflash_path: dflash,
-        dflash_draft: dflash_draft,
+        dflash_draft: eff_draft,
+        dflash_tree: dflash_tree,
+        spec_mode: spec_mode,
         model_name: model_name,
         host: host,
         port: port,
@@ -398,12 +437,12 @@ priv fn serve_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sy
     })?
 }
 
-/// Parses `MODEL --prompt FILE [--dflash PATH] [--dflash-draft 7] [--branches 1..8] [--max-turns 6] [--max-tokens 1024] [--max-prefix 65536] [--temperature 0.0] [--effort medium] [--workdir DIR] [--json]`.
+/// Parses `MODEL --prompt FILE [--dflash PATH] [--dflash-draft 15] [--branches 1..8] [--max-turns 6] [--max-tokens 1024] [--max-prefix 65536] [--temperature 0.0] [--effort medium] [--workdir DIR] [--json]`.
 priv fn rlm_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } fails { GpuError } {
-    let usage = "usage: blood_cpp rlm MODEL --prompt FILE [--dflash PATH] [--dflash-draft 7] [--branches 1..8] [--max-turns 6] [--max-tokens 1024] [--max-prefix 65536] [--temperature 0.0] [--effort medium] [--workdir DIR] [--json]"
+    let usage = "usage: blood_cpp rlm MODEL --prompt FILE [--dflash PATH] [--dflash-draft 15] [--branches 1..8] [--max-turns 6] [--max-tokens 1024] [--max-prefix 65536] [--temperature 0.0] [--effort medium] [--workdir DIR] [--json]"
     if args.len() < 2 { fail GpuError { message: usage } }
     let dflash: str = ""
-    let dflash_draft: u32 = 7
+    let dflash_draft: u32 = 15
     let prompt_file: str = ""
     let workdir: str = ""
     let effort: str = "medium"

@@ -83,6 +83,12 @@ pub fn Gpu.open() -> Gpu needs { GpuSys } fails { GpuError } {
 
 pub fn Gpu.info(g: Gpu, what: u32) -> u64 needs { GpuSys } { GpuSys.bc_device_info(g.dev, what) }
 
+/// True on Apple10+ GPUs (M5, M6, ...) when macOS 26+ Metal 4 Neural Accelerators are available.
+pub fn Gpu.has_apple10(g: Gpu) -> bool needs { GpuSys } { g.info(4) != 0 }
+
+/// True when the active Metal shader library compiled with Metal 4 NAX (`mpp::tensor_ops`) enabled.
+pub fn Gpu.has_metal4_nax(g: Gpu) -> bool needs { GpuSys } { g.info(6) != 0 }
+
 pub fn Gpu.map_file(g: Gpu, path: str, mut file_len: u64) -> Buf needs { GpuSys } fails { GpuError } {
     let raw: u64 = 0
     check(GpuSys.bc_map_file(g.dev, path, mut raw, mut file_len))?
@@ -111,6 +117,10 @@ pub fn Gpu.resident(g: Gpu, bufs: [Buf]) -> Residency needs { GpuSys } fails { G
 pub fn Gpu.unresident(g: Gpu, r: Residency) needs { GpuSys } {
     GpuSys.bc_residency_remove(g.queue, r.raw)
 }
+
+pub fn Buf.null() -> Buf { Buf { raw: 0 } }
+
+pub fn Residency.null() -> Residency { Residency { raw: 0 } }
 
 pub fn Buf.release(b: Buf) needs { GpuSys } {
     GpuSys.bc_release(b.raw)

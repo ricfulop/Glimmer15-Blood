@@ -360,3 +360,83 @@ MM_PRE("iq3_xxs", PreIQ3_XXS)
 MM_PRE("iq3_s", PreIQ3_S)
 MM_PRE("iq2_s", PreIQ2_S)
 #undef MM_PRE
+
+// Metal 4 / Apple M5+ Neural Accelerator (NAX) SLC-striped quantized prefill & ViT GEMM:
+// Dequantizes each weight stripe ONCE via shared Q::decode_8 into an L2/SLC-resident FP16 buffer,
+// then dispatches hardware-pipelined mpp::tensor_ops::matmul2d (64x64, 4 SGs, 0 B SMEM, ~60 TFLOP/s).
+// Gated on Apple10+ (M5, M6, ...); M1-M4 automatically use Metal 3.2 simdgroup_matrix above.
+#if defined(HAS_METAL4_NAX)
+kernel void cast_f32_to_f16(
+    const device float4 *x [[buffer(0)]],
+    device half4 *xh [[buffer(1)]],
+    constant uint &n4 [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n4) xh[gid] = half4(x[gid]);
+}
+
+template <typename Q>
+kernel void dequant_f16_stripe(
+    const device uchar *w [[buffer(0)]],
+    device half *wf16 [[buffer(1)]],
+    constant NaxParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint k8 = gid.x;
+    const uint lr = gid.y;
+    const uint row = p.out_off + lr;
+    if (lr >= p.n_stripe || row >= p.n_out || (k8 << 3) >= p.n_in) return;
+    const uint k = (k8 >> 2) << 5;
+    const uint part = k8 & 3u;
+    float vals[8];
+    Q::decode_8(w + ulong(row) * p.row_bytes, k, part, vals);
+    device half4 *dst = (device half4 *)(wf16 + ulong(lr) * p.n_in + k + (part << 3));
+    dst[0] = half4(vals[0], vals[1], vals[2], vals[3]);
+    dst[1] = half4(vals[4], vals[5], vals[6], vals[7]);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void nax_mm_f16_64x64(
+    const device half *X [[buffer(0)]],
+    const device half *W [[buffer(1)]],
+    device float *Y [[buffer(2)]],
+    constant NaxParams &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]])
+{
+    using namespace mpp::tensor_ops;
+    auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half *>(X), dextents<int32_t, 2>(int(p.n_in), int(p.n_rows)));
+    auto tW = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half *>(W), dextents<int32_t, 2>(int(p.n_in), int(p.n_stripe)));
+    auto tY = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        Y, dextents<int32_t, 2>(int(p.n_out), int(p.n_rows)));
+    constexpr auto desc = matmul2d_descriptor(
+        64, 64, static_cast<int>(dynamic_extent),
+        false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sX = tX.slice(0, int(tg.y * 64u));
+    auto sW = tW.slice(0, int(tg.x * 64u));
+    auto sY = tY.slice(int(p.out_off + tg.x * 64u), int(tg.y * 64u));
+    op.run(sX, sW, sY);
+}
+
+#define DEQ_F16(NAME, Q)                                                                        \
+    template [[host_name("dequant_f16_" NAME)]] kernel void dequant_f16_stripe<Q>(              \
+        const device uchar *, device half *, constant NaxParams &, uint2);
+DEQ_F16("f32", PreF32)
+DEQ_F16("f16", PreF16)
+DEQ_F16("bf16", PreBF16)
+DEQ_F16("q4_0", PreQ4_0)
+DEQ_F16("q4_1", PreQ4_1)
+DEQ_F16("q8_0", PreQ8_0)
+DEQ_F16("iq4_nl", PreIQ4_NL)
+DEQ_F16("q2_K", PreQ2_K)
+DEQ_F16("q3_K", PreQ3_K)
+DEQ_F16("q4_K", PreQ4_K)
+DEQ_F16("q5_K", PreQ5_K)
+DEQ_F16("q6_K", PreQ6_K)
+DEQ_F16("iq3_xxs", PreIQ3_XXS)
+DEQ_F16("iq3_s", PreIQ3_S)
+DEQ_F16("iq2_s", PreIQ2_S)
+#undef DEQ_F16
+#endif

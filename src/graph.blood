@@ -7,6 +7,8 @@ namespace bcpp
 
 /// Prompt tokens per prefill command buffer, the most `mul_mm_pre` takes.
 pub const PREFILL_CHUNK: u32 = 512
+/// Compact prefill chunk used automatically on 16 GB Macs (`working_set < 14 GB`) to cut activation scratch ~4x.
+pub const PREFILL_CHUNK_LOW_MEM: u32 = 128
 
 /// Page granularity for lazily-grown Global INT4 KV cache slabs (supports 64K-256K+ with minimal idle RAM).
 pub const KV_PAGE_TOKENS: u32 = 4096
@@ -26,6 +28,8 @@ pub struct Graph {
     pub max_prefix: u32
     pub max_tail: u32
     pub max_agents: u32
+    /// Prompt tokens processed per prefill command buffer (128 on 16 GB Macs, 512 on 24 GB+ Macs).
+    pub prefill_chunk: u32
     /// Tokens now in the shared KV cache.
     pub prefix_len: u32
     /// GPU time of the last command buffer, in nanoseconds.
@@ -137,13 +141,27 @@ priv fn make_zero_inv_freq(g: Gpu, head_dim: u32) -> Buf needs { GpuSys } fails 
 }
 
 pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32) -> Graph needs { GpuSys } fails { GpuError } {
+    Graph.open_with_chunk(g, m, max_prefix, max_tail, max_agents, 0u32)?
+}
+
+/// Opens a Graph with an explicit `prefill_chunk_opt` (`0` = auto: 128 when Metal working set < 14 GB, else 512).
+pub fn Graph.open_with_chunk(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32, prefill_chunk_opt: u32) -> Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
     if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
+    let pchunk = if prefill_chunk_opt == 0 {
+        if g.info(1) < 14_000_000_000u64 { PREFILL_CHUNK_LOW_MEM } else { PREFILL_CHUNK }
+    } else if prefill_chunk_opt < 64 {
+        64u32
+    } else if prefill_chunk_opt > PREFILL_CHUNK {
+        PREFILL_CHUNK
+    } else {
+        prefill_chunk_opt
+    }
     let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
     let cap_p = if max_prefix > 0 { max_prefix } else { 1u32 }
     let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
-    // SWA ring capacity: swa_window + PREFILL_CHUNK guarantees zero ring collision within any prefill chunk.
-    let swa_ring_p = c.swa_window + PREFILL_CHUNK
+    // SWA ring capacity: swa_window + pchunk guarantees zero ring collision within any prefill chunk.
+    let swa_ring_p = c.swa_window + pchunk
     let cap_p_swa = if c.swa_window > 0 && cap_p > swa_ring_p { swa_ring_p } else { cap_p }
     let swa_ring_t = c.swa_window + 64
     let cap_t_swa = if c.swa_window > 0 && cap_t > swa_ring_t { swa_ring_t } else { cap_t }
@@ -167,7 +185,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     let e = c.n_embd.to_u64()
     let f = c.n_ff.to_u64()
     let r = rows.to_u64()
-    let nb: u64 = if r > PREFILL_CHUNK.to_u64() { r } else { PREFILL_CHUNK.to_u64() }
+    let nb: u64 = if r > pchunk.to_u64() { r } else { pchunk.to_u64() }
     let tok_bytes = kv_q4_tok_bytes(c.head_dim).to_u64()
 
     let shared_swa_bytes = min_buf_bytes(2 * n_swa * gd * cap_p_swa.to_u64())
@@ -223,6 +241,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         max_prefix: max_prefix,
         max_tail: max_tail,
         max_agents: max_agents,
+        prefill_chunk: pchunk,
         prefix_len: 0,
         last_gpu_ns: 0,
         cap_p: cap_p,
@@ -543,7 +562,7 @@ pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuE
     gr.ensure_q4_capacity(gr.prefix_len + total.to_u32())?
     let i: u64 = 0
     while i < total {
-        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let end = if i + gr.prefill_chunk.to_u64() < total { i + gr.prefill_chunk.to_u64() } else { total }
         let n = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.put_prefill(tokens[i..end], pos0)?
@@ -569,7 +588,7 @@ pub fn Graph.prefill_embds(mut gr: Graph, embds: [f32]) needs { GpuSys } fails {
     gr.ensure_q4_capacity(gr.prefix_len + total.to_u32())?
     let i: u64 = 0
     while i < total {
-        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let end = if i + gr.prefill_chunk.to_u64() < total { i + gr.prefill_chunk.to_u64() } else { total }
         let n = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.io.clear()
@@ -595,7 +614,7 @@ pub fn Graph.prefill_tap(mut gr: Graph, tokens: [u32], mut df: DFlash) needs { G
     let tb = TapBuf { buf: df.tap_buf, pipe: df.pipes.tap_copy }
     let i: u64 = 0
     while i < total {
-        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let end = if i + gr.prefill_chunk.to_u64() < total { i + gr.prefill_chunk.to_u64() } else { total }
         let n = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.put_prefill(tokens[i..end], pos0)?
@@ -623,7 +642,7 @@ pub fn Graph.prefill_embds_tap(mut gr: Graph, embds: [f32], mut df: DFlash) need
     let tb = TapBuf { buf: df.tap_buf, pipe: df.pipes.tap_copy }
     let i: u64 = 0
     while i < total {
-        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let end = if i + gr.prefill_chunk.to_u64() < total { i + gr.prefill_chunk.to_u64() } else { total }
         let n = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.io.clear()
@@ -1288,7 +1307,7 @@ pub fn Graph.debug_forward(mut gr: Graph, tokens: [u32]) -> DebugOut needs { Gpu
     let layer0: Vec<f32> = []
     let i: u64 = 0
     while i < n - 1 {
-        let end = if i + PREFILL_CHUNK.to_u64() < n - 1 { i + PREFILL_CHUNK.to_u64() } else { n - 1 }
+        let end = if i + gr.prefill_chunk.to_u64() < n - 1 { i + gr.prefill_chunk.to_u64() } else { n - 1 }
         let cn = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.put_prefill(tokens[i..end], pos0)?

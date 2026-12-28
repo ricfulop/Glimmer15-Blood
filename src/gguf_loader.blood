@@ -48,11 +48,11 @@ priv fn need_tensor(by_name: Map<str, TensorRef>, name: str) -> TensorRef fails 
 priv fn supported_type(t: u32) -> bool {
     t == 0 || t == 1 || t == 2 || t == 3 || t == 8
         || t == 10 || t == 11 || t == 12 || t == 13 || t == 14
-        || t == 18 || t == 20 || t == 21 || t == 22 || t == 30
+        || t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 30
 }
 
 priv fn supported_embed_type(t: u32) -> bool {
-    t == 0 || t == 1 || t == 8 || t == 12 || t == 13 || t == 14 || t == 30
+    t == 0 || t == 1 || t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 30
 }
 
 /// Reads `muse-glimmer.attention.sliding_window_pattern` (array of bools) or falls back to `(l % 4) < 3`.

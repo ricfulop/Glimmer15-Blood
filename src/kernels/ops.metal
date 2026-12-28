@@ -1,9 +1,54 @@
-// Small kernels for Muse Glimmer 1.5: embeddings (Q4_K/Q5_K/Q6_K/Q8_0/BF16/F16/F32),
+// Small kernels for Muse Glimmer 1.5: embeddings (Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/BF16/F16/F32),
 // RMSNorm (weighted, weightless, QK per-head, fused post-norm+residual), RoPE,
 // hybrid KV store (FP16 SWA ring & asymmetric INT4 q4_gs32_zpf16 global),
 // attention output gate (mul_sigmoid), SwiGLU, add, logit scale+softcap, argmax.
 
 // --- Embedding lookup kernels (one thread per output value: grid x over E, y over rows) ---
+
+kernel void embed_q2_K(device const uint *token [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                       device float *out [[buffer(2)]], constant VecParams &p [[buffer(3)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    uint j = gid.x, row = gid.y;
+    if (j >= p.n || row >= p.n_rows) return;
+    device const uchar *b = weight + ulong(token[row]) * p.row_bytes + ulong(j / 256) * 84;
+    uint k = j % 256;
+    uint half_idx = k / 128, jb = (k % 128) / 32, r = k % 32;
+    uint shift = 2 * jb;
+    uint is = half_idx * 8 + 2 * jb + (r / 16);
+    uchar sc = b[is];
+    float dl = float(*(device const half *)(b + 80)) * float(sc & 0xFu);
+    float ml = float(*(device const half *)(b + 82)) * float(sc >> 4);
+    uchar qb = b[16 + half_idx * 32 + r];
+    out[ulong(row) * p.n + j] = dl * float((qb >> shift) & 3u) - ml;
+}
+
+kernel void embed_q3_K(device const uint *token [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                       device float *out [[buffer(2)]], constant VecParams &p [[buffer(3)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    uint j = gid.x, row = gid.y;
+    if (j >= p.n || row >= p.n_rows) return;
+    device const uchar *b = weight + ulong(token[row]) * p.row_bytes + ulong(j / 256) * 110;
+    uint k = j % 256;
+    uint half_idx = k / 128, jb = (k % 128) / 32, r = k % 32;
+    uint shift = 2 * jb;
+    uchar m_bit = uchar(1u << (half_idx * 4 + jb));
+    uint is = half_idx * 8 + 2 * jb + (r / 16);
+    uint a0 = as_type<uint>(ushort2(*(device const packed_ushort2 *)(b + 96)));
+    uint a1 = as_type<uint>(ushort2(*(device const packed_ushort2 *)(b + 100)));
+    uint a2 = as_type<uint>(ushort2(*(device const packed_ushort2 *)(b + 104)));
+    const uint km1 = 0x03030303u, km2 = 0x0F0F0F0Fu;
+    uint sc_w;
+    if (is < 4)       sc_w = (a0 & km2) | (((a2 >> 0) & km1) << 4);
+    else if (is < 8)  sc_w = (a1 & km2) | (((a2 >> 2) & km1) << 4);
+    else if (is < 12) sc_w = ((a0 >> 4) & km2) | (((a2 >> 4) & km1) << 4);
+    else              sc_w = ((a1 >> 4) & km2) | (((a2 >> 6) & km1) << 4);
+    int sc_i = int((sc_w >> (8 * (is & 3u))) & 0xFFu) - 32;
+    float dl = float(*(device const half *)(b + 108)) * float(sc_i);
+    uchar qb = b[32 + half_idx * 32 + r];
+    uchar hm = b[r];
+    int v = int((qb >> shift) & 3u) - ((hm & m_bit) ? 0 : 4);
+    out[ulong(row) * p.n + j] = dl * float(v);
+}
 
 kernel void embed_q4_K(device const uint *token [[buffer(0)]], device const uchar *weight [[buffer(1)]],
                        device float *out [[buffer(2)]], constant VecParams &p [[buffer(3)]],

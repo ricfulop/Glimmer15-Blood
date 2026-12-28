@@ -573,3 +573,39 @@ test "Global NoPE zero inv_freq keeps Q and K position-invariant across position
         }
     }
 }
+
+test "Graph.open_with_chunk 128 matches 512 bit-exact with smaller scratch allocation" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM_SYNTH)?
+        let ids: Vec<u32> = [((i * 19 + 7) % 400 + 4).to_u32() for i in 0u64..201]
+
+        let gr512 = Graph.open_with_chunk(g, m, 4096, 16, 1, 512)?
+        let alloc512 = g.info(2)
+        assert gr512.prefill_chunk == 512
+        gr512.prefill(ids[0..200])?
+        let out512: Vec<u32> = []
+        let c512 = ids[200]
+        for s in 0u32..6 {
+            let t = gr512.decode_step_ex([c512], [200u32 + s], [s + 1], 1, true)?
+            out512.push(t[0])
+            c512 = t[0]
+        }
+        gr512.release()
+
+        let gr128 = Graph.open_with_chunk(g, m, 4096, 16, 1, 128)?
+        let alloc128 = g.info(2)
+        assert gr128.prefill_chunk == 128
+        assert alloc128 < alloc512
+        gr128.prefill(ids[0..200])?
+        let out128: Vec<u32> = []
+        let c128 = ids[200]
+        for s in 0u32..6 {
+            let t = gr128.decode_step_ex([c128], [200u32 + s], [s + 1], 1, true)?
+            out128.push(t[0])
+            c128 = t[0]
+        }
+        gr128.release()
+        assert out128 == out512
+    }
+}

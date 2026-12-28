@@ -1,4 +1,4 @@
-/// Encoders for the quantized prefill matrix kernels (all 15 GGML types).
+/// Encoders for the quantized prefill matrix kernels (all 17 GGML types).
 /// On Apple M5+ (Metal 4 NAX, `Apple10+`), uses SLC-striped dequant-once + `mpp::tensor_ops::matmul2d`
 /// for `n_rows >= 64` (30B prefill and ViT-G/14 vision encoder), with automatic Metal 3.2 fallback on M1-M4.
 namespace bcpp
@@ -23,6 +23,8 @@ pub struct MatmulPrePipes {
     priv q4_k: Pipe
     priv q5_k: Pipe
     priv q6_k: Pipe
+    priv iq2_xxs: Pipe
+    priv iq2_xs: Pipe
     priv iq3_xxs: Pipe
     priv iq3_s: Pipe
     priv iq2_s: Pipe
@@ -42,6 +44,8 @@ pub struct MatmulPrePipes {
     priv dq_q4_k: Pipe
     priv dq_q5_k: Pipe
     priv dq_q6_k: Pipe
+    priv dq_iq2_xxs: Pipe
+    priv dq_iq2_xs: Pipe
     priv dq_iq3_xxs: Pipe
     priv dq_iq3_s: Pipe
     priv dq_iq2_s: Pipe
@@ -66,21 +70,23 @@ pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } 
     let q4_k = g.pipeline("mul_mm_pre_q4_K", c)?
     let q5_k = g.pipeline("mul_mm_pre_q5_K", c)?
     let q6_k = g.pipeline("mul_mm_pre_q6_K", c)?
+    let iq2_xxs = g.pipeline("mul_mm_pre_iq2_xxs", c)?
+    let iq2_xs = g.pipeline("mul_mm_pre_iq2_xs", c)?
     let iq3_xxs = g.pipeline("mul_mm_pre_iq3_xxs", c)?
     let iq3_s = g.pipeline("mul_mm_pre_iq3_s", c)?
     let iq2_s = g.pipeline("mul_mm_pre_iq2_s", c)?
 
     if g.has_metal4_nax() {
-        let large_mem = g.info(1) >= 24_000_000_000u64
-        let w_cap_halfs: u64 = if large_mem { 28_311_552u64 } else { 16_777_216u64 } // 56 MB or 32 MB FP16
-        let x_cap_halfs: u64 = if large_mem { 18_874_368u64 } else { 10_485_760u64 } // 36 MB or 20 MB FP16
+        let ws = g.info(1)
+        let w_cap_halfs: u64 = if ws >= 24_000_000_000u64 { 28_311_552u64 } else if ws >= 14_000_000_000u64 { 16_777_216u64 } else { 8_388_608u64 } // 56 MB / 32 MB / 16 MB FP16
+        let x_cap_halfs: u64 = if ws >= 24_000_000_000u64 { 18_874_368u64 } else if ws >= 14_000_000_000u64 { 10_485_760u64 } else { 4_194_304u64 } // 36 MB / 20 MB / 8 MB FP16
         let w_f16 = g.buffer(w_cap_halfs * 2)?
         let x_f16 = g.buffer(x_cap_halfs * 2)?
         let nax_res = g.resident([w_f16, x_f16])?
         return MatmulPrePipes {
             g: g,
             f32_p: f32_p, f16_p: f16_p, bf16: bf16, q4_0: q4_0, q4_1: q4_1, q8_0: q8_0, iq4_nl: iq4_nl,
-            q2_k: q2_k, q3_k: q3_k, q4_k: q4_k, q5_k: q5_k, q6_k: q6_k, iq3_xxs: iq3_xxs, iq3_s: iq3_s, iq2_s: iq2_s,
+            q2_k: q2_k, q3_k: q3_k, q4_k: q4_k, q5_k: q5_k, q6_k: q6_k, iq2_xxs: iq2_xxs, iq2_xs: iq2_xs, iq3_xxs: iq3_xxs, iq3_s: iq3_s, iq2_s: iq2_s,
             has_nax: true,
             cast_f16: g.pipeline("cast_f32_to_f16", c)?,
             nax_mm: g.pipeline("nax_mm_f16_64x64", c)?,
@@ -96,6 +102,8 @@ pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } 
             dq_q4_k: g.pipeline("dequant_f16_q4_K", c)?,
             dq_q5_k: g.pipeline("dequant_f16_q5_K", c)?,
             dq_q6_k: g.pipeline("dequant_f16_q6_K", c)?,
+            dq_iq2_xxs: g.pipeline("dequant_f16_iq2_xxs", c)?,
+            dq_iq2_xs: g.pipeline("dequant_f16_iq2_xs", c)?,
             dq_iq3_xxs: g.pipeline("dequant_f16_iq3_xxs", c)?,
             dq_iq3_s: g.pipeline("dequant_f16_iq3_s", c)?,
             dq_iq2_s: g.pipeline("dequant_f16_iq2_s", c)?,
@@ -112,24 +120,24 @@ pub fn MatmulPrePipes.open(g: Gpu, s: Shape) -> MatmulPrePipes needs { GpuSys } 
     MatmulPrePipes {
         g: g,
         f32_p: f32_p, f16_p: f16_p, bf16: bf16, q4_0: q4_0, q4_1: q4_1, q8_0: q8_0, iq4_nl: iq4_nl,
-        q2_k: q2_k, q3_k: q3_k, q4_k: q4_k, q5_k: q5_k, q6_k: q6_k, iq3_xxs: iq3_xxs, iq3_s: iq3_s, iq2_s: iq2_s,
+        q2_k: q2_k, q3_k: q3_k, q4_k: q4_k, q5_k: q5_k, q6_k: q6_k, iq2_xxs: iq2_xxs, iq2_xs: iq2_xs, iq3_xxs: iq3_xxs, iq3_s: iq3_s, iq2_s: iq2_s,
         has_nax: false,
         cast_f16: f32_p, nax_mm: f32_p,
         dq_f32: f32_p, dq_f16: f32_p, dq_bf16: f32_p, dq_q4_0: f32_p, dq_q4_1: f32_p, dq_q8_0: f32_p, dq_iq4_nl: f32_p,
-        dq_q2_k: f32_p, dq_q3_k: f32_p, dq_q4_k: f32_p, dq_q5_k: f32_p, dq_q6_k: f32_p, dq_iq3_xxs: f32_p, dq_iq3_s: f32_p, dq_iq2_s: f32_p,
+        dq_q2_k: f32_p, dq_q3_k: f32_p, dq_q4_k: f32_p, dq_q5_k: f32_p, dq_q6_k: f32_p, dq_iq2_xxs: f32_p, dq_iq2_xs: f32_p, dq_iq3_xxs: f32_p, dq_iq3_s: f32_p, dq_iq2_s: f32_p,
         w_f16: zbuf, x_f16: zbuf, w_cap_halfs: 0, x_cap_halfs: 0, nax_res: zres,
     }
 }
 
 pub fn MatmulPrePipes.release(p: MatmulPrePipes) needs { GpuSys } {
-    for pp in [p.f32_p, p.f16_p, p.bf16, p.q4_0, p.q4_1, p.q8_0, p.iq4_nl, p.q2_k, p.q3_k, p.q4_k, p.q5_k, p.q6_k, p.iq3_xxs, p.iq3_s, p.iq2_s] {
+    for pp in [p.f32_p, p.f16_p, p.bf16, p.q4_0, p.q4_1, p.q8_0, p.iq4_nl, p.q2_k, p.q3_k, p.q4_k, p.q5_k, p.q6_k, p.iq2_xxs, p.iq2_xs, p.iq3_xxs, p.iq3_s, p.iq2_s] {
         pp.release()
     }
     if p.has_nax {
         p.g.unresident(p.nax_res)
         p.w_f16.release()
         p.x_f16.release()
-        for pp in [p.cast_f16, p.nax_mm, p.dq_f32, p.dq_f16, p.dq_bf16, p.dq_q4_0, p.dq_q4_1, p.dq_q8_0, p.dq_iq4_nl, p.dq_q2_k, p.dq_q3_k, p.dq_q4_k, p.dq_q5_k, p.dq_q6_k, p.dq_iq3_xxs, p.dq_iq3_s, p.dq_iq2_s] {
+        for pp in [p.cast_f16, p.nax_mm, p.dq_f32, p.dq_f16, p.dq_bf16, p.dq_q4_0, p.dq_q4_1, p.dq_q8_0, p.dq_iq4_nl, p.dq_q2_k, p.dq_q3_k, p.dq_q4_k, p.dq_q5_k, p.dq_q6_k, p.dq_iq2_xxs, p.dq_iq2_xs, p.dq_iq3_xxs, p.dq_iq3_s, p.dq_iq2_s] {
             pp.release()
         }
     }
@@ -147,6 +155,8 @@ priv fn MatmulPrePipes.dq_pipe(p: MatmulPrePipes, ty: u32) -> Pipe fails { GpuEr
         12 => p.dq_q4_k
         13 => p.dq_q5_k
         14 => p.dq_q6_k
+        16 => p.dq_iq2_xxs
+        17 => p.dq_iq2_xs
         18 => p.dq_iq3_xxs
         20 => p.dq_iq4_nl
         21 => p.dq_iq3_s
@@ -169,6 +179,8 @@ pub fn MatmulPrePipes.enc(p: MatmulPrePipes, e: Enc, w: Buf, t: TensorRef, x: At
         12 => p.q4_k
         13 => p.q5_k
         14 => p.q6_k
+        16 => p.iq2_xxs
+        17 => p.iq2_xs
         18 => p.iq3_xxs
         20 => p.iq4_nl
         21 => p.iq3_s

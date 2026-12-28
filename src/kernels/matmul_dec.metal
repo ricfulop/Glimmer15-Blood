@@ -1,6 +1,6 @@
 // Quantized decode matmul: Y = X * W^T for 1 row (r1), 8 rows (r8), or 16 rows (r16) of X.
 //
-// Supports ALL 15 GGML weight formats used by Muse Glimmer 1.5 (UD-Q2_K_XL, UD-Q4_K_XL, mmproj)
+// Supports ALL 17 GGML weight formats used by Muse Glimmer 1.5 (UD-IQ2_XXS, UD-IQ2_XS, UD-Q2_K_XL, UD-Q4_K_XL, mmproj)
 // and arbitrary n_in divisible by block size (e.g. 512, 1536, 4096, 6656, 19968).
 //
 // Metal KDA Optimized Decode Quantized GEMMs:
@@ -409,6 +409,8 @@ MM_DEC("q3_K", PreQ3_K)
 MM_DEC("q4_K", PreQ4_K)
 MM_DEC("q5_K", PreQ5_K)
 MM_DEC("q6_K", PreQ6_K)
+MM_DEC("iq2_xxs", PreIQ2_XXS)
+MM_DEC("iq2_xs", PreIQ2_XS)
 MM_DEC("iq3_xxs", PreIQ3_XXS)
 MM_DEC("iq3_s", PreIQ3_S)
 MM_DEC("iq2_s", PreIQ2_S)

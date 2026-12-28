@@ -17,6 +17,8 @@ priv fn kda_type_name(ty: u32) -> str {
         12 => "Q4_K"
         13 => "Q5_K"
         14 => "Q6_K"
+        16 => "IQ2_XXS"
+        17 => "IQ2_XS"
         18 => "IQ3_XXS"
         20 => "IQ4_NL"
         21 => "IQ3_S"

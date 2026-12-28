@@ -1,4 +1,4 @@
-/// Encoders for the quantized decode matrix kernels (all 15 GGML types, r1/r8/r16).
+/// Encoders for the quantized decode matrix kernels (all 17 GGML types, r1/r8/r16).
 namespace bcpp
 
 priv const MM_OUT: u32 = 16
@@ -17,6 +17,8 @@ pub struct MatmulPipes {
     priv q4_k: Pipe
     priv q5_k: Pipe
     priv q6_k: Pipe
+    priv iq2_xxs: Pipe
+    priv iq2_xs: Pipe
     priv iq3_xxs: Pipe
     priv iq3_s: Pipe
     priv iq2_s: Pipe
@@ -39,6 +41,8 @@ pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails 
         q4_k: g.pipeline("mul_mm_dec_q4_K_r$r", c)?,
         q5_k: g.pipeline("mul_mm_dec_q5_K_r$r", c)?,
         q6_k: g.pipeline("mul_mm_dec_q6_K_r$r", c)?,
+        iq2_xxs: g.pipeline("mul_mm_dec_iq2_xxs_r$r", c)?,
+        iq2_xs: g.pipeline("mul_mm_dec_iq2_xs_r$r", c)?,
         iq3_xxs: g.pipeline("mul_mm_dec_iq3_xxs_r$r", c)?,
         iq3_s: g.pipeline("mul_mm_dec_iq3_s_r$r", c)?,
         iq2_s: g.pipeline("mul_mm_dec_iq2_s_r$r", c)?,
@@ -62,6 +66,8 @@ pub fn MatmulPipes.open_r16h(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } f
         q4_k: g.pipeline("mul_mm_dec_q4_K_r16h", c)?,
         q5_k: g.pipeline("mul_mm_dec_q5_K_r16h", c)?,
         q6_k: g.pipeline("mul_mm_dec_q6_K_r16h", c)?,
+        iq2_xxs: g.pipeline("mul_mm_dec_iq2_xxs_r16h", c)?,
+        iq2_xs: g.pipeline("mul_mm_dec_iq2_xs_r16h", c)?,
         iq3_xxs: g.pipeline("mul_mm_dec_iq3_xxs_r16h", c)?,
         iq3_s: g.pipeline("mul_mm_dec_iq3_s_r16h", c)?,
         iq2_s: g.pipeline("mul_mm_dec_iq2_s_r16h", c)?,
@@ -81,6 +87,8 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         12 => p.q4_k
         13 => p.q5_k
         14 => p.q6_k
+        16 => p.iq2_xxs
+        17 => p.iq2_xs
         18 => p.iq3_xxs
         20 => p.iq4_nl
         21 => p.iq3_s

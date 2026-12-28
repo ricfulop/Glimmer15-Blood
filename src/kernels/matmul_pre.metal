@@ -1,5 +1,5 @@
-// Quantized prefill matmul + shared decode_8 dequantizers for all GGML weight formats
-// (F32, F16, BF16, Q4_0, Q4_1, Q8_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ2_S).
+// Quantized prefill matmul + shared decode_8 dequantizers for all 17 GGML weight formats
+// (F32, F16, BF16, Q4_0, Q4_1, Q8_0, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S).
 //
 // 64x64 output tiles (PRE_R=64, PRE_O=64, PRE_K=32, 256 threads / 8 simdgroups) with simdgroup_matrix FP32.
 // Every quant struct provides `decode_8(row, k, part, vals)` (where k % 32 == 0, part in 0..3)
@@ -249,6 +249,51 @@ struct PreIQ3_S {
     }
 };
 
+struct PreIQ2_XXS {
+    static constexpr constant uint BLK_K = 256;
+    static inline void decode_8(const device uchar *row, uint k, uint part, thread float out[8]) {
+        const device uchar *b = row + ulong(k / 256) * 66;
+        const uint ib32 = (k % 256) / 32;
+        const uint aux1 = pre_u32(b + 2 + ib32 * 8 + 4);
+        const float dl = pre_half(b) * (0.5f + float(aux1 >> 28)) * 0.25f;
+        const ulong gv = iq2xxs_grid[b[2 + ib32 * 8 + part]];
+        const uchar signs = ksigns_iq2xs[(aux1 >> (7 * part)) & 127u];
+        const uchar4 c1 = as_type<uchar4>(uint(gv));
+        const uchar4 c2 = as_type<uchar4>(uint(gv >> 32));
+        out[0] = dl * float(c1.x) * ((signs & kmask_iq2xs[0]) ? -1.0f : 1.0f);
+        out[1] = dl * float(c1.y) * ((signs & kmask_iq2xs[1]) ? -1.0f : 1.0f);
+        out[2] = dl * float(c1.z) * ((signs & kmask_iq2xs[2]) ? -1.0f : 1.0f);
+        out[3] = dl * float(c1.w) * ((signs & kmask_iq2xs[3]) ? -1.0f : 1.0f);
+        out[4] = dl * float(c2.x) * ((signs & kmask_iq2xs[4]) ? -1.0f : 1.0f);
+        out[5] = dl * float(c2.y) * ((signs & kmask_iq2xs[5]) ? -1.0f : 1.0f);
+        out[6] = dl * float(c2.z) * ((signs & kmask_iq2xs[6]) ? -1.0f : 1.0f);
+        out[7] = dl * float(c2.w) * ((signs & kmask_iq2xs[7]) ? -1.0f : 1.0f);
+    }
+};
+
+struct PreIQ2_XS {
+    static constexpr constant uint BLK_K = 256;
+    static inline void decode_8(const device uchar *row, uint k, uint part, thread float out[8]) {
+        const device uchar *b = row + ulong(k / 256) * 74;
+        const uint ib32 = (k % 256) / 32;
+        const uint sc_nib = (part < 2u) ? (b[66 + ib32] & 0xFu) : (b[66 + ib32] >> 4);
+        const float dl = pre_half(b) * (0.5f + float(sc_nib)) * 0.25f;
+        const uint q16 = uint(pre_u16(b + 2 + ib32 * 8 + 2 * part));
+        const ulong gv = iq2xs_grid[q16 & 511u];
+        const uchar signs = ksigns_iq2xs[q16 >> 9];
+        const uchar4 c1 = as_type<uchar4>(uint(gv));
+        const uchar4 c2 = as_type<uchar4>(uint(gv >> 32));
+        out[0] = dl * float(c1.x) * ((signs & kmask_iq2xs[0]) ? -1.0f : 1.0f);
+        out[1] = dl * float(c1.y) * ((signs & kmask_iq2xs[1]) ? -1.0f : 1.0f);
+        out[2] = dl * float(c1.z) * ((signs & kmask_iq2xs[2]) ? -1.0f : 1.0f);
+        out[3] = dl * float(c1.w) * ((signs & kmask_iq2xs[3]) ? -1.0f : 1.0f);
+        out[4] = dl * float(c2.x) * ((signs & kmask_iq2xs[4]) ? -1.0f : 1.0f);
+        out[5] = dl * float(c2.y) * ((signs & kmask_iq2xs[5]) ? -1.0f : 1.0f);
+        out[6] = dl * float(c2.z) * ((signs & kmask_iq2xs[6]) ? -1.0f : 1.0f);
+        out[7] = dl * float(c2.w) * ((signs & kmask_iq2xs[7]) ? -1.0f : 1.0f);
+    }
+};
+
 struct PreIQ2_S {
     static constexpr constant uint BLK_K = 256;
     static inline void decode_8(const device uchar *row, uint k, uint part, thread float out[8]) {
@@ -356,6 +401,8 @@ MM_PRE("q3_K", PreQ3_K)
 MM_PRE("q4_K", PreQ4_K)
 MM_PRE("q5_K", PreQ5_K)
 MM_PRE("q6_K", PreQ6_K)
+MM_PRE("iq2_xxs", PreIQ2_XXS)
+MM_PRE("iq2_xs", PreIQ2_XS)
 MM_PRE("iq3_xxs", PreIQ3_XXS)
 MM_PRE("iq3_s", PreIQ3_S)
 MM_PRE("iq2_s", PreIQ2_S)
@@ -435,6 +482,8 @@ DEQ_F16("q3_K", PreQ3_K)
 DEQ_F16("q4_K", PreQ4_K)
 DEQ_F16("q5_K", PreQ5_K)
 DEQ_F16("q6_K", PreQ6_K)
+DEQ_F16("iq2_xxs", PreIQ2_XXS)
+DEQ_F16("iq2_xs", PreIQ2_XS)
 DEQ_F16("iq3_xxs", PreIQ3_XXS)
 DEQ_F16("iq3_s", PreIQ3_S)
 DEQ_F16("iq2_s", PreIQ2_S)

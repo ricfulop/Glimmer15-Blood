@@ -6,7 +6,7 @@
 - **`1.64x` faster streaming decode & up to `1.76x` over baseline DFlash-2:** **`50.6 tok/s`** pure decode (`48.1 tok/s` end-to-end) vs. stock `muse-inference`'s `30.9 tok/s` (`27.7–29.4 tok/s` e2e), plus **`+25.5%` to `+55.1%`** faster greedy decode (`26.07 tok/s` vs. `16.81 tok/s` linear-7, **`128/128` bit-exact**) and **`1.76x`** faster stochastic `T=0.7` decode (`28.07 tok/s` vs. `15.92 tok/s`) via 16-node DDTree + Zero-Entropy (`ZE`/`MZE`) speculative decoding.
 - **`2.50x` faster 1K prefill & `1.27x` faster ViT-G/14 vision on M5+ (Metal 4 Neural Accelerators, `BaseRT-M5` / arXiv:2607.19438):** Auto-detected on `MTLGPUFamilyApple10` (M5 & forward-compatible M6/Apple11+, with automatic Metal 3.2 fallback on M1–M4 or `GLIMMER_DISABLE_METAL4=1`). SLC-striped dequant-once + `mpp::tensor_ops::matmul2d` boosts 1K prefill **`67.6 -> 169.4 tok/s`** (`18.67 s -> 7.45 s`), M=512 prefill GEMMs **`3.59x–3.71x`** (`10.92–12.86 TFLOP/s`), and ViT-G/14 vision encoding **`2813 -> 2215 ms`** (`0 B` persistent VRAM).
 - **`62x` faster cold server boot:** **`0.34 s`** (`0.94 s` cold filesystem cache) vs. stock's `21.1 s` via zero-copy `newBufferWithBytesNoCopy` unified-memory GGUF mapping.
-- **`-4.8 GB` (`-24%`) lower memory & runs on 16 GB Macs:** **`11.88 GiB`** steady-state on **16 GB Macs** (where stock `muse-inference` OOMs) and **`14.13 GiB`** full server on **32 GB / 64 GB / 128 GB Macs** (vs. stock's `19.94 GB` RSS) — with **full 50-layer ViT-G/14 vision (`0 B` persistent decode VRAM)**, **SHA-256 `VisionCache` (`0.000 ms` repeat turns)**, **256K lazily paged Global INT4 KV (`114.5 MiB` idle at boot)**, **8-slot disk prefix LRU (`0 B` extra VRAM)**, **8-client continuous batching**, and a **native Blood RLM agent**.
+- **`-4.8 GB` (`-24%`) lower memory & dedicated 16 GB Mac Edition:** **`10.24 GiB`** steady-state on **16 GB Macs** via the dedicated 16 GB Edition (`UD-IQ2_XXS` + `--prefill-chunk 128`, staying **`>400 MiB` below macOS's `10.67 GiB` Metal working-set limit** with zero swap thrashing), **`14.13 GiB`** full server on **24 GB / 32 GB / 64 GB / 128 GB Macs** (vs. stock's `19.94 GB` RSS) — with **full 50-layer ViT-G/14 vision (`0 B` persistent decode VRAM)**, **SHA-256 `VisionCache` (`0.000 ms` repeat turns)**, **256K lazily paged Global INT4 KV (`114.5 MiB` idle at boot)**, **8-slot disk prefix LRU (`0 B` extra VRAM)**, **8-client continuous batching**, and a **native Blood RLM agent**.
 - **Zero Python / PyTorch / ExecuTorch runtime dependencies:** Single `1.6 MB` macOS `arm64` binary ([`bin/blood_cpp`](bin/blood_cpp)) compiled from `17,395` lines (`12,743` Blood + `4,306` Metal + `346` Obj-C FFI).
 - **16-Node DDTree/PRESTO + Zero-Entropy + AdaSpark + Grammar-as-a-Drafter (`GaaD`) + `D-Cut` + SAW-INT4 FWHT (`arXiv:2604.12989`, `2604.19157`, `2607.14647`, `2607.22634`, `2610.05774`, `2611.28349`, `2612.25280`):** Runs on **every Apple Silicon Mac (M1–M6)**. Combines confidence-adaptive 16-node draft trees, Zero-Entropy (`--spec-mode ze`/`mze`) verification, prompt/history n-gram grafting + EMA adaptive width (**`2.66x`** vs. `r1`, **`+32.3%` tok/cycle** `8.06` vs. `6.09`, **`130/130` exact** on code edits), `<atem:function_calls>` + strict RFC 8259 JSON grammar drafting with `lm_head` skip (**`+10.1%` tool-call acceptance** `6.36 -> 7.00 tok/cycle`, **100% valid JSON**), `D-Cut` multi-client batched speculative decode (**`1.38x–1.75x` fewer GPU steps**), and register-only group-local 32-dim FWHT rotation on Global INT4 KV (**`>4x` lower outlier L2 MSE** at `~0%` overhead).
 - **Metal KDA Kernel Optimizations (arXiv:2612.38337):** Native Blood GPU contract runner (`./bin/blood_cpp kda-bench`), **`34x–60x`** faster 2-stage parallel exact `dflash_topk16`, **`~3.1x`** faster Flash-SplitK `dflash_attn_swa`, **`2.24x–2.74x`** faster FP16-MMA `mul_mm_dec_r16h` DFlash-2 drafter GEMMs, and fused `post_norm_add_rms_norm` (-104 dispatches/pass) — verified with **`128/128` exact parity** and **`48/48` unit tests**.
@@ -21,7 +21,7 @@ Measured on **Apple M5 Max (128 GB Unified Memory)** against the official `muse-
 |---|---:|---:|---|
 | **Binary / Runtime Footprint** | Python + PyTorch + ExecuTorch + Helion | **`1.6 MB`** single native binary (`blood_cpp`) | Zero runtime dependencies |
 | **Cold Server Boot** (`--mmproj --dflash --max-batch 8`) | `21.1 s` | **`0.34 s`** (`0.94 s` cold FS cache) | **`62x` faster** (`22x` cold FS) |
-| **Steady-State Memory** (Full server: LLM + DFlash-2 + KV + 8-batch) | `19.94 GB` RSS | **`14.13 GiB`** (`11.88 GiB` 16 GB profile) | **`-4.8 GB` (`-24%`)** |
+| **Steady-State Memory** (Full server: LLM + DFlash-2 + KV + 8-batch) | `19.94 GB` RSS | **`14.13 GiB`** (`10.24 GiB` 16 GB Edition) | **`-4.8 GB` (`-24%`)** |
 | **256K-Cap Idle Boot KV Memory** (Paged Global INT4) | Static upfront allocation | **`114.5 MiB`** KV (`12.17 GB` total GPU alloc) | **`>1.1 GB` saved** at 256K cap |
 | **Streaming Pure Decode** (`verify_live.py`, 1,024 tokens) | `30.9 tok/s` | **`50.6 tok/s`** (`mean_acc = 6.77/8`, `151` cycles) | **`+63.8%` (`1.64x` faster)** |
 | **Streaming End-to-End** (`verify_live.py`, 1,024 tokens) | `27.7–29.4 tok/s` | **`48.1 tok/s`** (`TTFT = 1.07 s`) | **`+64–74%` (`1.74x` faster)** |
@@ -33,7 +33,7 @@ Measured on **Apple M5 Max (128 GB Unified Memory)** against the official `muse-
 | **Multi-Client Continuous Batching** (up to 8 clients) | Single-stream (`concurrency = 1` on 32 GB) | **8 concurrent SSE streams** (`39.0 tok/s` SSE; **`97.0 tok/s`** `r8` peak) | **New capability** |
 | **Native RLM Agent + Parallel Tree Search** (`blood_cpp rlm`) | External Python harness | Live-KV `ipython` loop (`0 ms` re-prefill) + 4–8 parallel branches | **New capability** |
 
-> **Quantization Note:** Stock `muse-inference` uses Meta's `17.9 GB` `model.pte` (`8da4w`), while the default bundle on Hugging Face ships Unsloth's `12.44 GB` `Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf` paired with Meta's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`1.88 GB`) and `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`1.66 GB`). `blood_cpp` natively compiles and verifies **all 15 GGML quantization formats** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`), so 32 GB+ Mac users can drop in any 4-bit checkpoint (such as `UD-Q4_K_XL` or `INT4-Q4_K`) via `--model` with zero recompilation.
+> **Quantization Note:** Stock `muse-inference` uses Meta's `17.9 GB` `model.pte` (`8da4w`). For **24 GB+ Macs**, the default bundle ships Unsloth's `12.44 GB` `Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf` paired with Meta's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`1.88 GB`) and `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`1.66 GB`). For **16 GB Macs**, the dedicated **16 GB Edition** (`./scripts/install-16gb.sh`) pairs Unsloth's **`10.00 GiB`** `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` with `--prefill-chunk 128` to stay safely below macOS's `10.67 GiB` Metal working-set limit (`10.24 GiB` total GPU alloc). `blood_cpp` natively compiles and verifies **all 17 GGML quantization formats** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ2_XXS`, `IQ2_XS`, plus `Q2_K`/`Q3_K` token embeddings), so 32 GB+ Mac users can also drop in any 4-bit checkpoint (such as `UD-Q4_K_XL` or `INT4-Q4_K`) via `--model` with zero recompilation.
 
 ### Metal 4 Neural Accelerators + 16-Node DDTree + Zero-Entropy (`ZE`/`MZE`) Benchmarks
 
@@ -67,16 +67,16 @@ Measured on **Apple M5 Max** on top of the Metal 4 NAX + DDTree-16 baseline (`f0
 
 ---
 
-## 16 GB & 32 GB Mac Comparison: Stock vs. `Glimmer15-Blood`
+## 16 GB, 24 GB & 32 GB Mac Comparison: Stock vs. `Glimmer15-Blood`
 
-| Capability / Resource | 16 GB Mac — Stock `muse-inference` | 16 GB Mac — `Glimmer15-Blood` | 32 GB Mac — Stock (`serve-32gb.toml`) | 32 GB Mac — `Glimmer15-Blood` |
+| Capability / Resource | 16 GB Mac — Stock `muse-inference` | 16 GB Mac — `Glimmer15-Blood` **16 GB Edition** | 24 GB / 32 GB Mac — Stock (`serve-32gb.toml`) | 24 GB / 32 GB Mac — `Glimmer15-Blood` |
 |---|---|---|---|---|
-| **Runs 30B Locally?** | **No (OOM / swap thrash)** — `model.pte` alone is `17.9 GB` (`~19.9 GB` RSS); 16 GB Macs are relegated to remote thin clients | **Yes!** **`11.88 GiB`** steady-state GPU alloc (on-demand vision + paged KV + 8-slot disk LRU); `13.81 GiB` with DFlash-2 on dedicated 16 GB Mac mini | **Yes (tight)** — `~19.0–19.5 GB` RSS leaves only `~12 GB` for macOS + IDE + browser | **Yes (huge headroom)** — **`14.13 GiB`** with DFlash-2 + 8-batch + 256K-cap paged KV + 8-slot disk LRU (`~17+ GB` free for OS/IDE!) |
-| **Max Context Window** | N/A | **64K–256K** (`114.5 MiB` idle KV; lazily paged in 4K slabs) | **128K** (static KV allocation) | **256K** (`114.5 MiB` idle KV at boot; `203 MiB` at 9K tokens) |
-| **Concurrent Clients / Agents** | N/A | `1` solo (`2–4` with `--max-tail 512`) | **Locked to `concurrency = 1`** (no parallel `rlm.spawn_many`) | **Up to `8` concurrent SSE streams / `8` parallel RLM branches** (`--max-batch 8`) |
-| **Multi-Turn Prefix Cache** | N/A | **8-slot Disk LRU** (`0 B` VRAM, `97.5%` hit, `15.3 ms` reload) | **Locked to `prefix_cache_entries = 1`** (helper calls evict active chat) | **8-slot Disk LRU** (`0 B` VRAM, `97.5%` hit, `11.5x` faster TTFT) |
-| **Multimodal Vision (ViT-G/14)** | N/A (`mmproj` baked into `.pte`) | **Full 50-layer ViT-G/14** on demand (`0 B` decode VRAM, Turn-2 SHA-256 cache `0.000 ms`) | Permanently occupies `~1.55 GB` inside `model.pte` even for text-only coding | **On-Demand ViT-G/14 (`0 B` decode VRAM)** + **SHA-256 `VisionCache` (`0.000 ms`, `0 B` spike)** |
-| **Speculative Decoding (`DFlash-2`)** | N/A | Optional (`11.88 GiB` off / `13.81 GiB` on headless 16 GB Mac mini) | Included (`30.9 tok/s` on M5 Max) | **Included + Fused (`TILES=4` FP32 `r8`)** — **`50.6 tok/s`** on M5 Max (`1.64x` faster) |
+| **Runs 30B Locally?** | **No (OOM / swap thrash)** — `model.pte` alone is `17.9 GB` (`~19.9 GB` RSS); 16 GB Macs are relegated to remote thin clients | **Yes — zero swap thrash!** **`10.24 GiB`** (`10.26 GiB` M5) steady-state GPU alloc via `UD-IQ2_XXS` (`10.00 GiB`) + `--prefill-chunk 128` (**`>400 MiB` below macOS's `10.67 GiB` Metal working-set limit**) | **Tight on 32 GB / OOM on 24 GB** — `~19.0–19.5 GB` RSS leaves `~12 GB` on 32 GB | **Yes (huge headroom)** — **`14.13 GiB`** with `UD-Q2_K_XL` + DFlash-2 + 4-batch (24 GB) / 8-batch (32 GB) + paged KV + 8-slot disk LRU |
+| **Max Context Window** | N/A | **32K** (`16.3 MiB` boot Global INT4 KV, `4,096` tail, lossless FP16 SWA ring; `10.35 GiB` at full 32K) | **128K** (static KV allocation) | **32K (24 GB) / 64K–256K (32 GB+)** (`114.5 MiB` idle KV at 256K cap; lazily paged in 4K slabs) |
+| **Concurrent Clients / Agents** | N/A | `1` solo (`--max-batch 1`, `--prefill-chunk 128`) | **Locked to `concurrency = 1`** (no parallel `rlm.spawn_many`) | **Up to `4` (24 GB) / `8` (32 GB+) concurrent SSE streams / parallel RLM branches** |
+| **Multi-Turn Prefix Cache** | N/A | **4-slot Disk LRU** (`0 B` VRAM, `97.5%` hit, `15.3 ms` reload) | **Locked to `prefix_cache_entries = 1`** (helper calls evict active chat) | **8-slot Disk LRU** (`0 B` VRAM, `97.5%` hit, `11.5x` faster TTFT) |
+| **Multimodal Vision (ViT-G/14)** | N/A (`mmproj` baked into `.pte`) | Optional (`--with-mmproj`, on-demand `0 B` idle VRAM) | Permanently occupies `~1.55 GB` inside `model.pte` even for text-only coding | **On-Demand ViT-G/14 (`0 B` decode VRAM)** + **SHA-256 `VisionCache` (`0.000 ms`, `0 B` spike)** |
+| **Speculative Decoding (`DFlash-2`)** | N/A | Off by default to stay under `10.67 GiB` (`--with-dflash` optional if raising `iogpu.wired_limit_mb`) | Included (`30.9 tok/s` on M5 Max) | **Included on 24 GB+ Macs** (`50.6 tok/s` on M5 Max, `1.64x` faster) |
 | **Cold Boot Time** | N/A | **`0.34–0.94 s`** (zero-copy `mmap`) | `21.1 s` (Python + PyTorch + ExecuTorch) | **`0.34 s`** (`62x` faster) |
 | **4-Bit (`UD-Q4_K_XL` ~17.5 GB) Option** | N/A | N/A (weights exceed 16 GB) | `~19.5 GB` RSS (1 client, 1 prefix slot) | **Fits comfortably on 32 GB** (`~18.5–19.5 GB` with `0 B` idle vision, `115 MiB` idle KV, 8-slot disk LRU) |
 
@@ -84,7 +84,29 @@ Measured on **Apple M5 Max** on top of the Metal 4 NAX + DDTree-16 baseline (`f0
 
 ## Quickstart & Install Instructions (Apple Silicon macOS)
 
-### Option A: One-Command Turnkey Install (Downloads Weights from Hugging Face)
+### Dedicated 16 GB Mac Edition (`10.24 GiB` GPU Footprint — Zero Swap Thrash)
+
+On 16 GB Apple Silicon Macs, macOS caps the default Metal GPU working set (`recommendedMaxWorkingSetSize`) at **`10.67 GiB`** (`2/3` of RAM). Standard `12.44 GB` `UD-Q2_K_XL` weights exceed that ceiling and trigger Metal page-table thrashing on every token.
+
+The **16 GB Edition** fixes this by combining:
+1. Native Metal kernels for Unsloth's **`10.00 GiB`** `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (`IQ2_XXS`, `IQ2_XS`, `Q3_K`/`Q2_K` embeddings).
+2. An automatic low-memory engine diet (`--prefill-chunk 128` cuts activation scratch `189.8 -> 48.2 MiB`; slimmed `24 MB` M5 NAX scratch; `4K`-paged Global INT4 KV; lossless FP16 SWA ring; `4,096`-token single-turn generation).
+
+Total GPU allocation is **`10.24 GiB` on M1–M4** (`10.26 GiB` on M5) at boot and **`10.35 GiB` at full 32K context** — staying **`>320–430 MiB` below `10.67 GiB`** with no `sudo sysctl` tweaks needed.
+
+```bash
+# Install 16 GB Edition (downloads engine + 10.00 GiB UD-IQ2_XXS weights)
+git clone https://github.com/ricfulop/Glimmer15-Blood.git
+cd Glimmer15-Blood
+./scripts/install-16gb.sh
+
+# Launch 16 GB Edition server
+~/models/glimmer15-blood/scripts/start-server-16gb.sh
+```
+
+> Or run without cloning via `curl -fsSL https://raw.githubusercontent.com/ricfulop/Glimmer15-Blood/main/scripts/install-16gb.sh | bash`. Pass `--with-mmproj` to include on-demand ViT-G/14 vision (`0 B` idle VRAM).
+
+### Option A: Standard One-Command Turnkey Install (Auto-Detects 16 / 24 / 32 / 64–128 GB)
 
 Requires `huggingface_hub` (`pip install -U huggingface_hub` or `brew install huggingface-cli`):
 
@@ -95,9 +117,9 @@ cd Glimmer15-Blood
 ```
 
 What `scripts/install.sh` does automatically:
-1. Detects your Mac's unified memory (`16 GB`, `32 GB`, or `64–128 GB`).
-2. Downloads `Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf`, `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, and (on 32 GB+ Macs, or with `--with-dflash` on 16 GB) `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` from [`ric-fulop/MIT-CBA-Glimmer15-Blood`](https://huggingface.co/ric-fulop/MIT-CBA-Glimmer15-Blood) into `~/models/glimmer15-blood`.
-3. Verifies every downloaded file against [`SHA256SUMS`](SHA256SUMS), clears macOS quarantine on `bin/blood_cpp`, and runs `blood_cpp selfcheck` across all 15 GGML quantization kernels.
+1. Detects your Mac's unified memory (`16 GB`, `24 GB`, `32 GB`, or `64–128 GB`).
+2. On **16 GB Macs**, installs the **16 GB Edition** (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, `10.00 GiB` from Unsloth); on **24 GB+ Macs**, downloads `Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf`, `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` from [`ric-fulop/MIT-CBA-Glimmer15-Blood`](https://huggingface.co/ric-fulop/MIT-CBA-Glimmer15-Blood) into `~/models/glimmer15-blood`.
+3. Verifies every downloaded file against [`SHA256SUMS`](SHA256SUMS), clears macOS quarantine on `bin/blood_cpp`, and runs `blood_cpp selfcheck` across all 17 GGML quantization kernels.
 
 ### Option B: Start the OpenAI-Compatible Metal Server
 
@@ -105,16 +127,19 @@ What `scripts/install.sh` does automatically:
 ~/models/glimmer15-blood/scripts/start-server.sh
 ```
 
-`start-server.sh` automatically selects `16gb`, `32gb`, or `128gb`, or you can override explicitly:
+`start-server.sh` automatically selects `16gb`, `24gb`, `32gb`, or `128gb`, or you can override explicitly:
 
 ```bash
-# Force 32 GB profile (DFlash-2 + 8-client continuous batching + 64K paged KV + 8-slot disk LRU)
+# Force 16 GB Edition (10.24 GiB steady-state, UD-IQ2_XXS, prefill_chunk=128, 32K paged KV, 4-slot disk LRU)
+~/models/glimmer15-blood/scripts/start-server-16gb.sh
+
+# Force 24 GB profile (UD-Q2_K_XL + DFlash-2 + 4-client continuous batching + 32K paged KV + 8-slot disk LRU)
+~/models/glimmer15-blood/scripts/start-server.sh --profile 24gb
+
+# Force 32 GB profile (UD-Q2_K_XL + DFlash-2 + 8-client continuous batching + 64K paged KV + 8-slot disk LRU)
 ~/models/glimmer15-blood/scripts/start-server.sh --profile 32gb
 
-# Force 16 GB profile (11.88 GiB steady-state, on-demand vision, 64K paged KV, 8-slot disk LRU)
-~/models/glimmer15-blood/scripts/start-server.sh --profile 16gb
-
-# Force 128 GB profile (DFlash-2 + 8-client continuous batching + 256K paged KV)
+# Force 128 GB profile (UD-Q2_K_XL + DFlash-2 + 8-client continuous batching + 256K paged KV)
 ~/models/glimmer15-blood/scripts/start-server.sh --profile 128gb
 
 # Use a custom 4-bit GGUF on a 32 GB+ Mac (e.g., UD-Q4_K_XL or INT4-Q4_K)
@@ -148,7 +173,7 @@ Every subsystem of `muse-inference` was re-engineered in Blood (`12,743` lines a
 | # | Component Ported to Blood + Metal | Core Engineering Change | Concrete Benefit on 16 GB & 32 GB Macs |
 |---|---|---|---|
 | **1** | **Zero-Copy GGUF + Native Blood Binary** (`src/gguf_loader.blood`, `src/model.blood`, `src/main.blood`) | Replaced Python + PyTorch + ExecuTorch with a single **`1.45 MB`** binary using `newBufferWithBytesNoCopy` unified-memory mapping | Cuts cold boot **`21.1 s -> 0.34 s` (`62x`)** and eliminates **`~1.5–2.0 GB`** of Python/PyTorch/MLX runtime RSS |
-| **2** | **All-15 GGML Quant Metal Kernels** (`src/kernels/matmul_dec.metal`, `matmul_pre.metal`, `iq_tables.metal`) | Native `simdgroup_matrix` kernels for all 15 GGML types (`Q2_K`..`Q8_0`, `IQ2_S`..`IQ4_NL`, `BF16`/`F16`/`F32`) across `r1`/`r8`/`r16`/prefill | Unlocks **`UD-Q2_K_XL` (`12.44 GB`)** on **16 GB Macs** and `UD-Q4_K_XL` on **32 GB+ Macs** with zero code changes |
+| **2** | **All-17 GGML Quant Metal Kernels** (`src/kernels/matmul_dec.metal`, `matmul_pre.metal`, `ops.metal`, `iq_tables.metal`) | Native `simdgroup_matrix` kernels for all 17 GGML types (`Q2_K`..`Q8_0`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`..`IQ4_NL`, `BF16`/`F16`/`F32`) across `r1`/`r8`/`r16`/prefill + `Q2_K`/`Q3_K` embeddings | Unlocks **`UD-IQ2_XXS` (`10.00 GiB`)** on **16 GB Macs** (`10.24 GiB` total), `UD-Q2_K_XL` on **24 GB+**, and `UD-Q4_K_XL` on **32 GB+ Macs** with zero code changes |
 | **3** | **Hybrid SWA FP16 Ring + Lazily Paged 256K Global INT4 KV** (`src/graph.blood`, `attn_prefix.metal`, `attn_tail.metal`, `ops.metal`) | 39 SWA layers capped to a fixed 2048-token FP16 ring; 13 Global layers compressed to asymmetric `q4_gs32_zpf16` (`80 B`/tok/head) and lazily paged in `4K`-token slabs | Shrinks 256K-cap boot KV from **`>1.23 GB` -> `114.5 MiB`** (`>1.1 GB` saved), enabling 256K context without upfront OOM |
 | **4** | **On-Demand ViT-G/14 Vision Encoder** (`src/vision.blood`, `vision.metal`, `metal_bridge.m`) | Maps `mmproj` (`1.66 GB`) via macOS ImageIO + Lanczos-3 + 50-layer ViT only when an image arrives, then immediately unresidents & releases every Metal buffer via `defer` | Reclaims **`1.55+ GB`** of permanent VRAM during text/coding (**`0 B` decode leak** proven live) |
 | **5** | **SHA-256 Vision Embedding Cache** (`src/vision.blood`, `src/server.blood`) | 16-slot host-RAM LRU keyed by `std.crypto.sha256(mmproj_path \|\| raw_bytes)` | Eliminates repeated ViT passes in multi-turn vision chats (**`374 ms` + `1.67 GB` peak -> `0.000 ms` + `0 B` GPU spike**) |

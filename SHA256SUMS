@@ -1,4 +1,6 @@
-c8c0464ae74c29bf26e9350f8e60da06262815a1bc55ac0e232a4c24ce18e8bd  bin/blood_cpp
+aff27a99e1189acc9e954991ce4e15bd53bd54a3698f4f44568ebb92079d4d36  bin/blood_cpp
+e47bd96abd79f277b86a73869b8cdcd29236b8a3a292940aff608cf5ea921339  gguf/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf
+156983ef904295d7f4d729ea319eb59c305b182d9c58dd7659a256675c2b8909  gguf/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf
 757a054e63a25605232c29a333909737d67536b99e1ba04416fdcd706ce95b26  gguf/Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf
 f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2  gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827  gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf

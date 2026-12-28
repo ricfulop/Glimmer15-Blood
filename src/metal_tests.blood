@@ -47,3 +47,151 @@ test "synthetic glimmer model file maps from the repo root" {
         b.release()
     }
 }
+
+priv fn abs_f32(v: f32) -> f32 { if v < 0.0f32 { -v } else { v } }
+
+test "IQ2_XXS and IQ2_XS decode r1 and prefill match libggml reference" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let s = Shape { rows: 1, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
+        let mm = MatmulPipes.open(g, s)?
+        let mm_pre = MatmulPrePipes.open(g, s)?
+        defer mm_pre.release()
+
+        // Deterministic input x[256] = ((i * 13 + 7) % 29 - 14) * 0.1
+        let x_bytes: Vec<u8> = []
+        for i in 0u64..256u64 {
+            let v = (((i * 13 + 7) % 29).to_i64() - 14).to_f32() * 0.1f32
+            x_bytes.push_u32_le(v.to_bits())
+        }
+        let x_buf = g.buffer(256 * 4)?
+        x_buf.write(0, x_bytes)?
+
+        // IQ2_XXS block (66B, d=0.25 -> 0x3400, seed=73)
+        let w_xxs_bytes: Vec<u8> = []
+        for i in 0u64..66u64 { w_xxs_bytes.push(((i * 73 + 37) & 0xFFu64).to_u8()) }
+        w_xxs_bytes[0] = 0x00u8
+        w_xxs_bytes[1] = 0x34u8
+        let w_xxs = g.buffer(66)?
+        w_xxs.write(0, w_xxs_bytes)?
+
+        // IQ2_XS block (74B, d=0.25 -> 0x3400, seed=89)
+        let w_xs_bytes: Vec<u8> = []
+        for i in 0u64..74u64 { w_xs_bytes.push(((i * 89 + 37) & 0xFFu64).to_u8()) }
+        w_xs_bytes[0] = 0x00u8
+        w_xs_bytes[1] = 0x34u8
+        let w_xs = g.buffer(74)?
+        w_xs.write(0, w_xs_bytes)?
+
+        let y_dec_xxs = g.buffer(64)?
+        let y_pre_xxs = g.buffer(64)?
+        let y_dec_xs = g.buffer(64)?
+        let y_pre_xs = g.buffer(64)?
+        defer {
+            for b in [x_buf, w_xxs, w_xs, y_dec_xxs, y_pre_xxs, y_dec_xs, y_pre_xs] { b.release() }
+        }
+
+        let t_xxs = TensorRef { off: 0, ggml_type: 16u32, n_in: 256u32, n_out: 1u32, row_bytes: 66u32 }
+        let t_xs = TensorRef { off: 0, ggml_type: 17u32, n_in: 256u32, n_out: 1u32, row_bytes: 74u32 }
+        let e = g.begin()?
+        mm.enc(e, w_xxs, t_xxs, At { buf: x_buf, off: 0 }, At { buf: y_dec_xxs, off: 0 }, 1)?
+        mm_pre.enc(e, w_xxs, t_xxs, At { buf: x_buf, off: 0 }, At { buf: y_pre_xxs, off: 0 }, 1)?
+        mm.enc(e, w_xs, t_xs, At { buf: x_buf, off: 0 }, At { buf: y_dec_xs, off: 0 }, 1)?
+        mm_pre.enc(e, w_xs, t_xs, At { buf: x_buf, off: 0 }, At { buf: y_pre_xs, off: 0 }, 1)?
+        e.submit()?
+        let _span = e.wait()?
+
+        let out: [u8; 4] = [0; 4]
+        y_dec_xxs.read(0, mut out)?
+        let v_dec_xxs = f32.from_bits(std.bytes.load_u32_le(out, 0))
+        y_pre_xxs.read(0, mut out)?
+        let v_pre_xxs = f32.from_bits(std.bytes.load_u32_le(out, 0))
+        y_dec_xs.read(0, mut out)?
+        let v_dec_xs = f32.from_bits(std.bytes.load_u32_le(out, 0))
+        y_pre_xs.read(0, mut out)?
+        let v_pre_xs = f32.from_bits(std.bytes.load_u32_le(out, 0))
+
+        assert abs_f32(v_dec_xxs - 79.803125f32) < 1e-3f32
+        assert abs_f32(v_pre_xxs - 79.803125f32) < 1e-3f32
+        assert abs_f32(v_dec_xs - (-138.71875f32)) < 1e-3f32
+        assert abs_f32(v_pre_xs - (-138.71875f32)) < 1e-3f32
+    }
+}
+
+test "embed_q3_K and embed_q2_K match libggml reference" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let s = Shape { rows: 1, heads: 32, kv_heads: 2, head_dim: 128, chunk: PREFIX_CHUNK }
+        let ops = OpsPipes.open(g, s)?
+
+        let tok_buf = g.buffer(64)?
+        let tb: Vec<u8> = []
+        tb.push_u32_le(0u32)
+        tok_buf.write(0, tb)?
+
+        // Q3_K block (110B, d at 108 = 0.125 -> 0x3000, seed=53)
+        let w_q3k_bytes: Vec<u8> = []
+        for i in 0u64..110u64 { w_q3k_bytes.push(((i * 53 + 37) & 0xFFu64).to_u8()) }
+        w_q3k_bytes[108] = 0x00u8
+        w_q3k_bytes[109] = 0x30u8
+        let w_q3k = g.buffer(110)?
+        w_q3k.write(0, w_q3k_bytes)?
+
+        // Q2_K block (84B, d at 80 = 0.125 -> 0x3000, m at 82 = 0.0625 -> 0x2c00, seed=61, +19)
+        let w_q2k_bytes: Vec<u8> = []
+        for i in 0u64..84u64 { w_q2k_bytes.push(((i * 61 + 19) & 0xFFu64).to_u8()) }
+        w_q2k_bytes[80] = 0x00u8
+        w_q2k_bytes[81] = 0x30u8
+        w_q2k_bytes[82] = 0x00u8
+        w_q2k_bytes[83] = 0x2Cu8
+        let w_q2k = g.buffer(84)?
+        w_q2k.write(0, w_q2k_bytes)?
+
+        let out_q3k = g.buffer(256 * 4)?
+        let out_q2k = g.buffer(256 * 4)?
+        defer {
+            for b in [tok_buf, w_q3k, w_q2k, out_q3k, out_q2k] { b.release() }
+        }
+
+        let t_q3k = TensorRef { off: 0, ggml_type: 11u32, n_in: 256u32, n_out: 1u32, row_bytes: 110u32 }
+        let t_q2k = TensorRef { off: 0, ggml_type: 10u32, n_in: 256u32, n_out: 1u32, row_bytes: 84u32 }
+        let e = g.begin()?
+        ops.enc_embed(e, w_q3k, t_q3k, At { buf: tok_buf, off: 0 }, At { buf: out_q3k, off: 0 }, 1)?
+        ops.enc_embed(e, w_q2k, t_q2k, At { buf: tok_buf, off: 0 }, At { buf: out_q2k, off: 0 }, 1)?
+        e.submit()?
+        let _span = e.wait()?
+
+        let b3: Vec<u8> = Vec.filled(256 * 4, 0u8)
+        let b2: Vec<u8> = Vec.filled(256 * 4, 0u8)
+        out_q3k.read(0, mut b3)?
+        out_q2k.read(0, mut b2)?
+        let v3: Vec<f32> = [f32.from_bits(std.bytes.load_u32_le(b3, i * 4)) for i in 0u64..256u64]
+        let v2: Vec<f32> = [f32.from_bits(std.bytes.load_u32_le(b2, i * 4)) for i in 0u64..256u64]
+
+        assert abs_f32(v3[0] - (-1.375f32)) < 1e-5f32
+        assert abs_f32(v3[15] - 5.5f32) < 1e-5f32
+        assert abs_f32(v3[16] - 1.25f32) < 1e-5f32
+        assert abs_f32(v3[63] - 14.0f32) < 1e-5f32
+        assert abs_f32(v3[128] - 0.0f32) < 1e-5f32
+        assert abs_f32(v3[191] - 11.0f32) < 1e-5f32
+        assert abs_f32(v3[255] - (-3.375f32)) < 1e-5f32
+
+        assert abs_f32(v2[0] - 1.0625f32) < 1e-5f32
+        assert abs_f32(v2[15] - 0.6875f32) < 1e-5f32
+        assert abs_f32(v2[16] - (-0.3125f32)) < 1e-5f32
+        assert abs_f32(v2[63] - 0.5f32) < 1e-5f32
+        assert abs_f32(v2[128] - 3.1875f32) < 1e-5f32
+        assert abs_f32(v2[191] - (-0.4375f32)) < 1e-5f32
+        assert abs_f32(v2[255] - 1.625f32) < 1e-5f32
+
+        let dot3: f32 = 0.0f32
+        let dot2: f32 = 0.0f32
+        for i in 0u64..256u64 {
+            let x = (((i * 13 + 7) % 29).to_i64() - 14).to_f32() * 0.1f32
+            dot3 += v3[i] * x
+            dot2 += v2[i] * x
+        }
+        assert abs_f32(dot3 - 23.9375f32) < 1e-3f32
+        assert abs_f32(dot2 - 7.3375f32) < 1e-3f32
+    }
+}

@@ -602,7 +602,13 @@ priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: Serve
     let temp = if root.get_view("temperature") is .Some(tv) { (tv.as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
     let top_p = if root.get_view("top_p") is .Some(pv) { (pv.as_f64() ?? 0.95).to_f32() } else { 0.95f32 }
     let top_k = if root.get_view("top_k") is .Some(kv) { (kv.as_u64() ?? 40).to_u32() } else { 40u32 }
-    let effort = if root.get_view("reasoning_effort") is .Some(ev) { ev.as_str() ?? "xhigh" } else { "xhigh" }
+    let effort: str = if root.get_view("reasoning_effort") is .Some(ev) {
+        ev.as_str() ?? "xhigh"
+    } else if root.get_view("reasoning") is .Some(rv) {
+        if rv.get_view("effort") is .Some(ev2) { ev2.as_str() ?? "xhigh" } else { "xhigh" }
+    } else {
+        "xhigh"
+    }
     let sp = if temp <= 0.0f32 { SampleParams.greedy() } else { SampleParams { temperature: temp, top_p: top_p, top_k: top_k } }
 
     let cp = render_chat_prompt(messages, root.get_view("tools"), effort)

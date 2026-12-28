@@ -4,8 +4,9 @@
 Verifies:
 1. /v1/models advertises muse-glimmer-1.5-30b-rlm
 2. Streaming text generation: TTFT, pure decode tok/s, end-to-end tok/s
-3. OpenAI function/tool calling (Prime Agent ipython contract)
+3. OpenAI function/tool calling (Prime Agent ipython contract) + tool-result turn omitting `name`
 4. Native on-demand multimodal vision (Turn-1 ViT + Turn-2 SHA-256 VisionCache hit)
+5. Long-context (>4096 tok) Global NoPE needle-in-a-haystack recall + nested `reasoning.effort`
 """
 
 from __future__ import annotations
@@ -220,6 +221,86 @@ def main() -> None:
     )
     vis_text2 = res_vis2["choices"][0]["message"].get("content") or ""
     print(f"5. Vision Turn-2 cached ({dt_vis2:.2f}s): {repr(vis_text2)}")
+
+    # 6. OpenAI/OpenCode multi-turn tool result omitting `name` (resolved via tool_call_id)
+    res_tool2, dt_tool2 = _post(
+        "/chat/completions",
+        {
+            "model": MODEL,
+            "messages": [
+                {"role": "user", "content": "Use the ipython tool to compute sum(i*i for i in range(1, 21))."},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_verify_sq",
+                            "type": "function",
+                            "function": {"name": "ipython", "arguments": '{"code":"sum(i*i for i in range(1, 21))"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_verify_sq", "content": "2870"},
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ipython",
+                        "description": "Execute Python code in a persistent IPython kernel.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"code": {"type": "string"}},
+                            "required": ["code"],
+                        },
+                    },
+                }
+            ],
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "reasoning": {"effort": "low"},
+        },
+    )
+    tool2_text = res_tool2["choices"][0]["message"].get("content") or ""
+    print(f"6. Tool result w/o name ({dt_tool2:.2f}s): {repr(tool2_text)}")
+    assert "2870" in tool2_text, f"Tool-result turn failed: {tool2_text!r}"
+
+    # 7. Long-context (>4096 tok) Global NoPE needle-recall check:
+    # Needle sits at the start of a >4500-token system prompt so SWA layers (window 4096)
+    # cannot attend to it — only the 13 Global NoPE layers can retrieve it.
+    needle = "ORBIT-7742"
+    haystack = "\n".join(
+        f"- Subsystem {i}: param_alpha={i * 7}, invariant check_inv_{i} active."
+        for i in range(250)
+    )
+    sys_long = (
+        f"Reference archive. Verification code: {needle}.\n"
+        f"Subsystem catalog:\n{haystack}\n"
+    )
+    res_long, dt_long = _post(
+        "/chat/completions",
+        {
+            "model": MODEL,
+            "messages": [
+                {"role": "system", "content": sys_long},
+                {
+                    "role": "user",
+                    "content": "What is the exact verification code at the top of the reference archive? Reply with only the code.",
+                },
+            ],
+            "max_tokens": 128,
+            "temperature": 0.0,
+            "reasoning": {"effort": "low"},
+        },
+        timeout=300.0,
+    )
+    long_msg = res_long["choices"][0]["message"]
+    long_text = long_msg.get("content") or ""
+    long_ptoks = (res_long.get("usage") or {}).get("prompt_tokens", 0)
+    print(f"7. Long-context Global NoPE ({dt_long:.2f}s, prompt={long_ptoks} toks): {repr(long_text)}")
+    assert long_ptoks > 4096, f"Expected >4096 prompt tokens to exceed SWA window, got {long_ptoks}"
+    assert needle in long_text, f"Global NoPE needle recall failed: {long_msg!r}"
+
     print("ALL_LIVE_CHECKS_PASSED")
 
 

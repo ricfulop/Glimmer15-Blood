@@ -252,16 +252,45 @@ pub fn render_chat_prompt(messages: view std.json.Value, tools: Option<view std.
             if m.get_view("content") is .Some(cv) { append_content_parts(cv, mut parts) }
             push_text_part(mut parts, "<|eot|>")
         } else if role == "tool" {
-            let tname = if m.get_view("name") is .Some(nv) { nv.as_str() ?? "tool" } else { "tool" }
+            let tname: str = if m.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+            if tname.is_empty() {
+                let tcid: str = if m.get_view("tool_call_id") is .Some(cv) { cv.as_str() ?? "" } else { "" }
+                if !tcid.is_empty() {
+                    for pi in 0u64..i {
+                        let .Some(pm) = messages.at_view(pi) else { continue }
+                        if pm.get_view("tool_calls") is .Some(tcv) {
+                            if tcv.is_array() {
+                                for ti in 0u64..tcv.len() {
+                                    let .Some(tc) = tcv.at_view(ti) else { continue }
+                                    let id_s = if tc.get_view("id") is .Some(iv) { iv.as_str() ?? "" } else { "" }
+                                    if id_s == tcid {
+                                        let fn_v = tc.get_view("function") ?? tc
+                                        if fn_v.get_view("name") is .Some(fn_nv) {
+                                            let found = fn_nv.as_str() ?? ""
+                                            if !found.is_empty() { tname = found }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if tname.is_empty() { tname = tcid }
+                }
+                if tname.is_empty() { tname = "tool" }
+            }
             push_text_part(mut parts, "<|start|>tool ${esc_header(tname)}<|message|><tool_output name=\"${esc_attr(tname)}\">\n")
             if m.get_view("content") is .Some(cv) { append_content_parts(cv, mut parts) }
             push_text_part(mut parts, "\n</tool_output><|eot|>")
         } else if role == "assistant" {
-            if m.get_view("reasoning_content") is .Some(rcv) {
-                let rc = rcv.as_str() ?? ""
-                if !rc.is_empty() {
-                    push_text_part(mut parts, "<|start|>assistant to=self<|message|>${esc_text(rc)}<|eom|>")
-                }
+            let rc: str = if m.get_view("reasoning_content") is .Some(rcv) {
+                rcv.as_str() ?? ""
+            } else if m.get_view("reasoning") is .Some(rv2) {
+                rv2.as_str() ?? ""
+            } else {
+                ""
+            }
+            if !rc.is_empty() {
+                push_text_part(mut parts, "<|start|>assistant to=self<|message|>${esc_text(rc)}<|eom|>")
             }
             let body = if m.get_view("content") is .Some(cv) { extract_plain_text(cv) } else { "" }
             let has_tc = if m.get_view("tool_calls") is .Some(tcv) { tcv.is_array() && tcv.len() > 0 } else { false }
@@ -590,4 +619,16 @@ test "render_chat_prompt maps reasoning_effort and tools cleanly" {
     assert full.contains("\"name\": \"ipython\"")
     assert full.contains("[func_name] (e.g., ipython)")
     assert full.ends_with("<|start|>assistant")
+}
+
+test "render_chat_prompt resolves tool message name from prior tool_call_id" {
+    let req = std.json.Value.parse("{\"messages\": [{\"role\": \"user\", \"content\": \"run ls\"}, {\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"call_42\", \"type\": \"function\", \"function\": {\"name\": \"bash\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}]}, {\"role\": \"tool\", \"tool_call_id\": \"call_42\", \"content\": \"README.md\"}]}")?
+    let .Some(msgs) = req.get_view("messages") else { assert false; return }
+    let cp = render_chat_prompt(msgs, .None, "medium")
+    let full: str = ""
+    for p in cp.parts {
+        if p is PromptPart.Text { text } { full.push(text) }
+    }
+    assert full.contains("Reasoning strength: 32.")
+    assert full.contains("<|start|>tool bash<|message|><tool_output name=\"bash\">\nREADME.md\n</tool_output><|eot|>")
 }

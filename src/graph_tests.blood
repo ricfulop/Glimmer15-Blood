@@ -504,3 +504,72 @@ test "D-Cut decode_step_batched_spec packs 2 clients x 4 tokens bit-exact vs seq
         assert b_next[1] == ref1_next[0]
     }
 }
+
+test "Global NoPE zero inv_freq keeps Q and K position-invariant across positions" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let s = Shape { rows: 1, heads: 2, kv_heads: 1, head_dim: 128, chunk: PREFIX_CHUNK }
+        let ops = OpsPipes.open(g, s)?
+        let inv_zero = make_zero_inv_freq(g, 128)?
+        let n: u32 = 3
+        let q_in = g.buffer((n * 2 * 128 * 4).to_u64())?
+        let q_out = g.buffer((n * 2 * 128 * 4).to_u64())?
+        let k_in = g.buffer((n * 128 * 4).to_u64())?
+        let v_in = g.buffer((n * 128 * 4).to_u64())?
+        let k_q4 = g.buffer((n * 80).to_u64())?
+        let v_q4 = g.buffer((n * 80).to_u64())?
+        let pos = g.buffer((n * 4).to_u64())?
+        let rb = g.buffer((n * 4).to_u64())?
+        defer {
+            for b in [inv_zero, q_in, q_out, k_in, v_in, k_q4, v_q4, pos, rb] { b.release() }
+        }
+        // Feed identical Q/K/V vectors at positions 0, 256, and 16384; NoPE must emit bit-exact identical Q & K!
+        let qb: Vec<u8> = []
+        let kb: Vec<u8> = []
+        let vb: Vec<u8> = []
+        for _r in 0u32..n {
+            for i in 0u64..256 {
+                let qv = (((i * 17 + 3) % 29).to_f32() - 14.0f32) * 0.11f32
+                qb.push_u32_le(qv.to_bits())
+            }
+            for i in 0u64..128 {
+                let kv = (((i * 13 + 5) % 23).to_f32() - 11.0f32) * 0.09f32
+                let vv = (((i * 7 + 1) % 19).to_f32() - 9.0f32) * 0.07f32
+                kb.push_u32_le(kv.to_bits())
+                vb.push_u32_le(vv.to_bits())
+            }
+        }
+        q_in.write(0, qb)?
+        k_in.write(0, kb)?
+        v_in.write(0, vb)?
+        let pb: Vec<u8> = []
+        let rbb: Vec<u8> = []
+        let ps: Vec<u32> = [0u32, 256u32, 16384u32]
+        for r in 0u32..n {
+            pb.push_u32_le(ps[r.to_u64()])
+            rbb.push_u32_le(r * 80)
+        }
+        pos.write(0, pb)?
+        rb.write(0, rbb)?
+
+        let e = g.begin()?
+        ops.enc_rope_q_global(e, s, at(q_in, 0), at(q_out, 0), at(inv_zero, 0), at(pos, 0), n)?
+        ops.enc_kv_store_q4(e, s, at(k_in, 0), at(v_in, 0), at(k_q4, 0), at(v_q4, 0), at(inv_zero, 0), at(pos, 0), at(rb, 0), n, n * 80)?
+        e.submit()?
+        let _span = e.wait()?
+
+        let qo = read_f32(q_out, 0, (n * 256).to_u64())?
+        for r in 1u64..3 {
+            for i in 0u64..256 {
+                assert qo[r * 256 + i] == qo[i]
+            }
+        }
+        let kbytes: Vec<u8> = Vec.filled((n * 80).to_u64(), 0u8)
+        k_q4.read(0, mut kbytes)?
+        for r in 1u64..3 {
+            for i in 0u64..80 {
+                assert kbytes[r * 80 + i] == kbytes[i]
+            }
+        }
+    }
+}

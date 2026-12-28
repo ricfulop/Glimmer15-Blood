@@ -14,8 +14,8 @@ pub const KV_PAGE_TOKENS: u32 = 4096
 /// Bytes per 32 dims in the asymmetric INT4 (`q4_gs32_zpf16`) global KV cache: half d, half m, uchar qs[16].
 pub const KV_Q4_BLK_BYTES: u32 = 20
 
-/// Magic header for disk prefix KV snapshots ("GLMKV002" — SAW-INT4 FWHT rotated Global KV).
-priv const SNAPSHOT_MAGIC: u64 = 0x323030564B4D4C47u64
+/// Magic header for disk prefix KV snapshots ("GLMKV003" — NoPE + SAW-INT4 FWHT Global KV).
+priv const SNAPSHOT_MAGIC: u64 = 0x333030564B4D4C47u64
 priv const SNAPSHOT_HDR_BYTES: u64 = 64
 
 /// Engine state for one Muse Glimmer 1.5 model.
@@ -128,6 +128,14 @@ priv fn make_inv_freq(g: Gpu, head_dim: u32, rope_base: f32) -> Buf needs { GpuS
     buf
 }
 
+priv fn make_zero_inv_freq(g: Gpu, head_dim: u32) -> Buf needs { GpuSys } fails { GpuError } {
+    let half = head_dim.to_u64() / 2
+    let inv: Vec<u8> = Vec.filled(half * 4, 0u8)
+    let buf = g.buffer(half * 4)?
+    buf.write(0, inv)?
+    buf
+}
+
 pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32) -> Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
     if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
@@ -147,7 +155,9 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     let mm = MatmulPipes.open(g, s)?
     let mm_pre = MatmulPrePipes.open(g, s)?
 
-    let inv_freq_global = make_inv_freq(g, c.head_dim, c.rope_base)?
+    // Muse Glimmer 1.5 uses iRoPE (every_n_layers_nope = 4): all 39 SWA layers use RoPE,
+    // while all 13 Global layers are NoPE (zero rotation: inv_freq = 0 -> cos=1, sin=0).
+    let inv_freq_global = make_zero_inv_freq(g, c.head_dim)?
     let inv_freq_swa = make_inv_freq(g, c.head_dim, c.rope_base_swa)?
 
     let n_swa = c.n_swa_layers.to_u64()

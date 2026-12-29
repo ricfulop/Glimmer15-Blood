@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Unified turnkey CLI for Glimmer15-Blood (Homebrew / standalone / bundled).
+# Works with zero Python and zero Unsloth dependencies on Apple Silicon Macs.
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [[ -L "$SCRIPT_PATH" ]]; do
+  LINK_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+  SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+  [[ "$SCRIPT_PATH" != /* ]] && SCRIPT_PATH="$LINK_DIR/$SCRIPT_PATH"
+done
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+PREFIX_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+DATA_DIR="${GLIMMER_BLOOD_DIR:-$HOME/models/glimmer15-blood}"
+PID_FILE="$DATA_DIR/server.pid"
+LOG_FILE="${GLIMMER_LOG_FILE:-$DATA_DIR/server.log}"
+HOST="${GLIMMER_HOST:-127.0.0.1}"
+PORT="${GLIMMER_PORT:-8000}"
+
+# Locate blood_cpp binary across Homebrew libexec, local checkout, and ~/models/glimmer15-blood
+resolve_bin() {
+  for cand in \
+    "${GLIMMER_BLOOD_BIN:-}" \
+    "$PREFIX_DIR/libexec/bin/blood_cpp" \
+    "$PREFIX_DIR/bin/blood_cpp" \
+    "$DATA_DIR/bin/blood_cpp"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_scripts_dir() {
+  for cand in \
+    "$PREFIX_DIR/libexec/scripts" \
+    "$SCRIPT_DIR" \
+    "$DATA_DIR/scripts"; do
+    if [[ -f "$cand/start-server.sh" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+detect_profile() {
+  local mem_gb="$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))"
+  if (( mem_gb <= 18 )); then
+    echo "16gb"
+  elif (( mem_gb <= 28 )); then
+    echo "24gb"
+  elif (( mem_gb <= 48 )); then
+    echo "32gb"
+  else
+    echo "128gb"
+  fi
+}
+
+recommended_model_path() {
+  local prof="$1"
+  if [[ "$prof" == "16gb" ]]; then
+    echo "$DATA_DIR/gguf/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf"
+  else
+    echo "$DATA_DIR/gguf/Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf"
+  fi
+}
+
+cmd_help() {
+  cat <<'EOF'
+glimmer15-blood — Native Blood + Metal 4 local server for Muse Glimmer 1.5 30B
+
+Usage:
+  glimmer15-blood up [--profile auto|16gb|24gb|32gb|128gb] [--port 8000] [--ollama] [--foreground]
+      Downloads the optimal quant for your Mac's RAM if missing, then starts the server.
+  glimmer15-blood install [--profile auto|16gb|24gb|32gb|128gb] [--with-mmproj] [--with-dflash]
+      Downloads weights and verifies SHA-256 checksums (zero Python required).
+  glimmer15-blood start [same flags as start-server.sh]
+      Starts the server in the foreground (used by brew services / launchd).
+  glimmer15-blood stop
+      Stops the background server.
+  glimmer15-blood status [--port 8000]
+      Prints live server status, RAM profile, GPU memory, and OpenAI/Ollama endpoints.
+  glimmer15-blood setup-opencode [--port 8000] [--context 131072]
+      Adds/updates the local muse-inference provider in ~/.config/opencode/opencode.json.
+  glimmer15-blood logs
+      Tails the background server log.
+  glimmer15-blood selfcheck
+      Verifies all 17 GGML quantization Metal kernels on your GPU.
+
+Profiles auto-detected by unified memory:
+  16 GB  -> UD-IQ2_XXS (10.00 GiB), prefill_chunk=128 (~10.24 GiB < 10.67 GiB limit)
+  24 GB  -> UD-Q2_K_XL + DFlash-2 + Vision + 4-client batching
+  32 GB  -> UD-Q2_K_XL + DFlash-2 + Vision + 8-client batching (64K context)
+  64 GB+ -> UD-Q2_K_XL + DFlash-2 + Vision + 8-client batching (256K context)
+EOF
+}
+
+cmd_install() {
+  local sdir
+  sdir="$(resolve_scripts_dir)"
+  exec "$sdir/install.sh" --dir "$DATA_DIR" "$@"
+}
+
+cmd_start() {
+  local sdir bbin
+  sdir="$(resolve_scripts_dir)"
+  bbin="$(resolve_bin)"
+  export GLIMMER_BLOOD_DIR="$DATA_DIR"
+  export GLIMMER_BLOOD_BIN="$bbin"
+  exec "$sdir/start-server.sh" "$@"
+}
+
+cmd_up() {
+  local profile="auto"
+  local foreground=0
+  local ollama_flag=()
+  local port="$PORT"
+  local extra=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --profile) profile="$2"; shift 2 ;;
+      --port) port="$2"; shift 2 ;;
+      --ollama) ollama_flag=(--ollama); shift ;;
+      --ollama-port) ollama_flag=(--ollama-port "$2"); shift 2 ;;
+      --foreground|-f) foreground=1; shift ;;
+      *) extra+=("$1"); shift ;;
+    esac
+  done
+
+  local eff_profile="$profile"
+  [[ "$eff_profile" == "auto" ]] && eff_profile="$(detect_profile)"
+  local need_model
+  need_model="$(recommended_model_path "$eff_profile")"
+
+  local sdir
+  sdir="$(resolve_scripts_dir)"
+  if [[ ! -f "$need_model" ]]; then
+    echo "==> Weights not found for ${eff_profile} profile; installing automatically..."
+    "$sdir/install.sh" --dir "$DATA_DIR" --profile "$eff_profile"
+  fi
+
+  local bbin
+  bbin="$(resolve_bin)"
+  export GLIMMER_BLOOD_DIR="$DATA_DIR"
+  export GLIMMER_BLOOD_BIN="$bbin"
+
+  if (( foreground == 1 )); then
+    exec "$sdir/start-server.sh" --profile "$eff_profile" --port "$port" ${ollama_flag[@]+"${ollama_flag[@]}"} ${extra[@]+"${extra[@]}"}
+  fi
+
+  if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    echo "Glimmer15-Blood is already running (PID $(cat "$PID_FILE")). Use 'glimmer15-blood status' or 'glimmer15-blood stop'."
+    return 0
+  fi
+
+  mkdir -p "$DATA_DIR"
+  nohup "$sdir/start-server.sh" --profile "$eff_profile" --port "$port" ${ollama_flag[@]+"${ollama_flag[@]}"} ${extra[@]+"${extra[@]}"} \
+    > "$LOG_FILE" 2>&1 < /dev/null &
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+
+  for _ in $(seq 1 60); do
+    if curl -fsS "http://${HOST}:${port}/health" >/dev/null 2>&1; then
+      echo "==> Glimmer15-Blood is running (PID ${pid}, profile=${eff_profile})"
+      echo "    OpenAI API: http://${HOST}:${port}/v1"
+      echo "    Ollama API: http://${HOST}:${port}/api/tags"
+      if (( ${#ollama_flag[@]} > 0 )); then
+        echo "    Ollama 11434: http://${HOST}:11434/api/tags"
+      fi
+      echo "    Log: ${LOG_FILE}"
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "Error: server exited early. Last log lines:" >&2
+      tail -n 25 "$LOG_FILE" >&2 || true
+      rm -f "$PID_FILE"
+      return 1
+    fi
+    sleep 0.25
+  done
+  echo "Warning: server still starting (PID ${pid}). Check 'glimmer15-blood logs'." >&2
+}
+
+cmd_stop() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE")"
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid"
+      echo "Stopped Glimmer15-Blood (PID ${pid})."
+    else
+      echo "Not running (stale PID ${pid})."
+    fi
+    rm -f "$PID_FILE"
+  else
+    local pids
+    pids="$(pgrep -f "blood_cpp serve" || true)"
+    if [[ -n "$pids" ]]; then
+      echo "$pids" | xargs kill
+      echo "Stopped blood_cpp serve (PIDs: ${pids})."
+    else
+      echo "Glimmer15-Blood is not running."
+    fi
+  fi
+}
+
+cmd_status() {
+  local port="$PORT"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port) port="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  local mem_gb="$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))"
+  local prof
+  prof="$(detect_profile)"
+  echo "Host RAM: ${mem_gb} GB (recommended profile: ${prof})"
+  echo "Data dir: ${DATA_DIR}"
+  local health
+  if health="$(curl -fsS "http://${HOST}:${port}/health" 2>/dev/null)"; then
+    echo "Server:   RUNNING at http://${HOST}:${port}"
+    echo "Health:   ${health}"
+  else
+    echo "Server:   STOPPED (no response at http://${HOST}:${port}/health)"
+  fi
+  if curl -fsS "http://${HOST}:11434/api/version" 2>/dev/null | grep -q "glimmer-blood"; then
+    echo "Ollama:   ACTIVE at http://${HOST}:11434"
+  fi
+}
+
+cmd_setup_opencode() {
+  local port="$PORT"
+  local ctx=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port) port="$2"; shift 2 ;;
+      --context) ctx="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  local prof
+  prof="$(detect_profile)"
+  if [[ -z "$ctx" ]]; then
+    case "$prof" in
+      16gb) ctx=32768 ;;
+      24gb) ctx=32768 ;;
+      32gb) ctx=65536 ;;
+      *) ctx=131072 ;;
+    esac
+  fi
+  local cfg_dir="$HOME/.config/opencode"
+  local cfg_path="$cfg_dir/opencode.json"
+  mkdir -p "$cfg_dir"
+  local has_vision="true"
+  [[ "$prof" == "16gb" && ! -f "$DATA_DIR/gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf" ]] && has_vision="false"
+
+  osascript -l JavaScript - "$cfg_path" "$HOST" "$port" "$ctx" "$prof" "$has_vision" <<'JXA'
+ObjC.import('Foundation');
+function run(argv) {
+  var cfgPath = argv[0];
+  var host = argv[1];
+  var port = argv[2];
+  var ctx = parseInt(argv[3], 10);
+  var prof = argv[4];
+  var hasVision = argv[5] === 'true';
+  var fm = $.NSFileManager.defaultManager;
+  var cfg = {};
+  if (fm.fileExistsAtPath(cfgPath)) {
+    var raw = $.NSString.stringWithContentsOfFileEncodingError(cfgPath, $.NSUTF8StringEncoding, null);
+    if (raw) {
+      cfg = JSON.parse(ObjC.unwrap(raw));
+    }
+  }
+  if (!cfg.providers) cfg.providers = {};
+  var inputs = hasVision ? ['text', 'image'] : ['text'];
+  var label = prof === '16gb'
+    ? 'Muse Glimmer 1.5 30B (16 GB Edition · UD-IQ2_XXS · Local Metal)'
+    : 'Muse Glimmer 1.5 30B RLM (Local Metal + Vision + DFlash-2)';
+  cfg.providers['muse-inference'] = {
+    name: 'Muse Inference',
+    package: '@opencode/ai/providers/openai-compatible',
+    settings: {
+      baseURL: 'http://' + host + ':' + port + '/v1',
+      apiKey: 'muse-inference'
+    },
+    models: {
+      'muse-glimmer-1.5-30b-rlm': {
+        name: label,
+        limit: { context: ctx, output: 4096 },
+        capabilities: {
+          input: inputs,
+          output: ['text'],
+          tools: true,
+          reasoning: { supported: true, effort: ['low', 'medium', 'high', 'xhigh'] }
+        },
+        compatibility: {
+          maxTokensField: 'max_tokens',
+          supportsPromptCacheKey: false
+        },
+        settings: { reasoningEffort: 'medium' }
+      }
+    }
+  };
+  var out = JSON.stringify(cfg, null, 2) + '\n';
+  $(out).writeToFileAtomicallyEncodingError(cfgPath, true, $.NSUTF8StringEncoding, null);
+  return 'Configured ' + cfgPath + ' (profile=' + prof + ', context=' + ctx + ', baseURL=http://' + host + ':' + port + '/v1)';
+}
+JXA
+}
+
+cmd_logs() {
+  if [[ -f "$LOG_FILE" ]]; then
+    tail -n 60 -f "$LOG_FILE"
+  else
+    echo "No log file yet at ${LOG_FILE}"
+  fi
+}
+
+cmd_selfcheck() {
+  local bbin
+  bbin="$(resolve_bin)"
+  exec "$bbin" selfcheck
+}
+
+SUBCMD="${1:-help}"
+shift || true
+
+case "$SUBCMD" in
+  up) cmd_up "$@" ;;
+  start) cmd_start "$@" ;;
+  stop) cmd_stop "$@" ;;
+  restart) cmd_stop; cmd_up "$@" ;;
+  status) cmd_status "$@" ;;
+  install) cmd_install "$@" ;;
+  setup-opencode) cmd_setup_opencode "$@" ;;
+  logs) cmd_logs "$@" ;;
+  selfcheck) cmd_selfcheck "$@" ;;
+  -h|--help|help) cmd_help ;;
+  *) echo "Unknown subcommand: $SUBCMD" >&2; cmd_help >&2; exit 1 ;;
+esac

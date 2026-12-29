@@ -4,11 +4,16 @@ set -euo pipefail
 # Memory-aware launcher for Glimmer15-Blood (auto-detects 16 GB / 24 GB / 32 GB / 64-128 GB Macs)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT_DIR="${GLIMMER_BLOOD_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+BLOOD_BIN="${GLIMMER_BLOOD_BIN:-$ROOT_DIR/bin/blood_cpp}"
+if [[ ! -x "$BLOOD_BIN" && -x "$SCRIPT_DIR/../bin/blood_cpp" ]]; then
+  BLOOD_BIN="$SCRIPT_DIR/../bin/blood_cpp"
+fi
 
 PROFILE="auto"
 HOST="${GLIMMER_HOST:-127.0.0.1}"
 PORT="${GLIMMER_PORT:-8000}"
+OLLAMA_PORT="${GLIMMER_OLLAMA_PORT:-0}"
 MODEL="${GLIMMER_MODEL:-}"
 MMPROJ="${GLIMMER_MMPROJ:-$ROOT_DIR/gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf}"
 DFLASH="${GLIMMER_DFLASH:-$ROOT_DIR/gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf}"
@@ -23,6 +28,8 @@ while [[ $# -gt 0 ]]; do
     --profile) PROFILE="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
+    --ollama) OLLAMA_PORT="11434"; shift ;;
+    --ollama-port) OLLAMA_PORT="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     --mmproj) MMPROJ="$2"; USE_MMPROJ="yes"; shift 2 ;;
     --with-mmproj) USE_MMPROJ="yes"; shift ;;
@@ -32,7 +39,7 @@ while [[ $# -gt 0 ]]; do
     --no-dflash) USE_DFLASH="no"; shift ;;
     --prefill-chunk) PREFILL_CHUNK="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 [--profile auto|16gb|24gb|32gb|128gb] [--host 127.0.0.1] [--port 8000] [--model PATH] [--prefill-chunk N] [--with-dflash | --no-dflash] [--with-mmproj | --no-mmproj] [extra blood_cpp serve args...]"
+      echo "Usage: $0 [--profile auto|16gb|24gb|32gb|128gb] [--host 127.0.0.1] [--port 8000] [--ollama | --ollama-port 11434] [--model PATH] [--prefill-chunk N] [--with-dflash | --no-dflash] [--with-mmproj | --no-mmproj] [extra blood_cpp serve args...]"
       exit 0
       ;;
     *) EXTRA_ARGS+=("$1"); shift ;;
@@ -109,7 +116,7 @@ case "$PROFILE" in
 esac
 
 CMD=(
-  "$ROOT_DIR/bin/blood_cpp" serve "$MODEL"
+  "$BLOOD_BIN" serve "$MODEL"
   --model-name "$MODEL_NAME"
   --host "$HOST"
   --port "$PORT"
@@ -119,6 +126,9 @@ CMD=(
   --prefix-cache-slots "$LRU_SLOTS"
 )
 
+if [[ "$OLLAMA_PORT" != "0" ]]; then
+  CMD+=(--ollama-port "$OLLAMA_PORT")
+fi
 if [[ "$PREFILL_CHUNK" != "0" ]]; then
   CMD+=(--prefill-chunk "$PREFILL_CHUNK")
 fi
@@ -132,5 +142,5 @@ if (( ${#EXTRA_ARGS[@]} > 0 )); then
   CMD+=("${EXTRA_ARGS[@]}")
 fi
 
-echo "==> Starting Glimmer15-Blood (profile=${PROFILE}, host_ram=${MEM_GB}GB, model=$(basename "$MODEL"), dflash=${USE_DFLASH}, mmproj=${USE_MMPROJ}, max_batch=${MAX_BATCH}, max_prefix=${MAX_PREFIX}, prefill_chunk=${PREFILL_CHUNK})"
+echo "==> Starting Glimmer15-Blood (profile=${PROFILE}, host_ram=${MEM_GB}GB, model=$(basename "$MODEL"), dflash=${USE_DFLASH}, mmproj=${USE_MMPROJ}, max_batch=${MAX_BATCH}, max_prefix=${MAX_PREFIX}, prefill_chunk=${PREFILL_CHUNK}, ollama_port=${OLLAMA_PORT})"
 exec "${CMD[@]}"

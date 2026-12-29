@@ -2,17 +2,10 @@
 set -euo pipefail
 
 # Dedicated 16 GB Apple Silicon Mac Edition installer for Glimmer15-Blood.
+# Zero Python / zero Unsloth / zero huggingface_hub required (falls back to resumable curl).
 #
-# Why a separate 16 GB Edition?
-#   macOS caps Metal GPU working-set memory on 16 GB Macs at ~10.67 GiB (2/3 of RAM).
-#   The standard 12.44 GB UD-Q2_K_XL weights exceed that budget and cause Metal
-#   pager/swap thrashing during decode and prefill.
-#
-#   The 16 GB Edition pairs:
-#     1. Unsloth's Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf (10.00 GiB, native IQ2_XXS + Q3_K Metal kernels)
-#     2. Engine memory diet (--prefill-chunk 128, 24 MB M5 NAX scratch, 4K paged Global INT4 KV)
-#   Total GPU allocation at boot: ~10.24 GiB (M1-M4) / ~10.26 GiB (M5) — >400 MiB
-#   BELOW macOS's 10.67 GiB Metal working-set limit with zero swap thrashing!
+# Total GPU allocation at boot: ~10.24 GiB (M1-M4) / ~10.26 GiB (M5) — >400 MiB
+# BELOW macOS's 10.67 GiB Metal working-set limit with zero swap thrashing!
 
 REPO="ric-fulop/MIT-CBA-Glimmer15-Blood"
 UNSLOTH_REPO="unsloth/Muse-Glimmer-1.5-30B-GGUF"
@@ -37,6 +30,7 @@ Usage: $0 [--dir PATH] [--with-mmproj] [--with-dflash] [--skip-checksums]
 Installs Glimmer15-Blood 16 GB Edition (~10.24 GiB steady-state GPU footprint):
   - Native Blood + Metal binary & scripts from https://huggingface.co/${REPO}
   - ${IQ2_XXS_FILE} (10.00 GiB) from https://huggingface.co/${UNSLOTH_REPO}
+  - Zero Python / Unsloth / huggingface_hub required (uses hf CLI if present, else curl)
 
 Options:
   --dir PATH        Install directory (default: \$HOME/models/glimmer15-blood)
@@ -61,47 +55,81 @@ MEM_GB="$(( MEM_BYTES / 1024 / 1024 / 1024 ))"
 echo "==> Glimmer15-Blood 16 GB Edition Installer (detected ${MEM_GB} GB unified memory)"
 echo "==> Target footprint: ~10.24 GiB GPU alloc (< 10.67 GiB macOS Metal working-set limit)"
 echo "==> Installing into: ${INSTALL_DIR}"
-mkdir -p "$INSTALL_DIR/gguf"
+mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/scripts" "$INSTALL_DIR/gguf"
 
 DL_BIN=""
 if command -v hf >/dev/null 2>&1; then
   DL_BIN="hf"
 elif command -v huggingface-cli >/dev/null 2>&1; then
   DL_BIN="huggingface-cli"
+fi
+
+curl_hf_file() {
+  local repo="$1"
+  local remote_path="$2"
+  local dest="$3"
+  local url="https://huggingface.co/${repo}/resolve/main/${remote_path}?download=true"
+  mkdir -p "$(dirname "$dest")"
+  echo "  downloading ${remote_path} ..."
+  curl -fL --retry 3 --retry-delay 2 -C - --progress-bar -o "${dest}.part" "$url"
+  mv -f "${dest}.part" "$dest"
+}
+
+# Remove existing binary before download so macOS AMFI gets a fresh inode.
+rm -f "$INSTALL_DIR/bin/blood_cpp"
+
+if [[ -n "$DL_BIN" ]]; then
+  CORE_INCLUDES=(
+    "bin/blood_cpp"
+    "scripts/*"
+    "SHA256SUMS"
+    "REPORT.md"
+  )
+  [[ "$WITH_MMPROJ" == "yes" ]] && CORE_INCLUDES+=("gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf")
+  [[ "$WITH_DFLASH" == "yes" ]] && CORE_INCLUDES+=("gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+
+  CORE_ARGS=("download" "$REPO" "--local-dir" "$INSTALL_DIR")
+  for pat in "${CORE_INCLUDES[@]}"; do
+    CORE_ARGS+=("--include" "$pat")
+  done
+
+  echo "==> Downloading Blood + Metal engine & scripts via ${DL_BIN} ..."
+  "$DL_BIN" "${CORE_ARGS[@]}"
+
+  echo "==> Downloading ${IQ2_XXS_FILE} (10.00 GiB) from https://huggingface.co/${UNSLOTH_REPO} ..."
+  "$DL_BIN" download "$UNSLOTH_REPO" \
+    --local-dir "$INSTALL_DIR/gguf" \
+    --include "$IQ2_XXS_FILE"
 else
-  echo "Error: neither 'hf' nor 'huggingface-cli' found. Install with: pip install -U huggingface_hub" >&2
-  exit 1
+  echo "==> Downloading Blood + Metal engine & scripts via curl (zero-Python mode) ..."
+  for f in \
+    "bin/blood_cpp" \
+    "SHA256SUMS" \
+    "REPORT.md" \
+    "scripts/glimmer15-blood" \
+    "scripts/install.sh" \
+    "scripts/install-16gb.sh" \
+    "scripts/start-server.sh" \
+    "scripts/start-server-16gb.sh" \
+    "scripts/verify_live.py"; do
+    curl_hf_file "$REPO" "$f" "$INSTALL_DIR/$f"
+  done
+  if [[ "$WITH_MMPROJ" == "yes" && ! -f "$INSTALL_DIR/gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf" ]]; then
+    curl_hf_file "$REPO" "gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf" "$INSTALL_DIR/gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+  fi
+  if [[ "$WITH_DFLASH" == "yes" && ! -f "$INSTALL_DIR/gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" ]]; then
+    curl_hf_file "$REPO" "gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" "$INSTALL_DIR/gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+  fi
+  if [[ ! -f "$INSTALL_DIR/gguf/${IQ2_XXS_FILE}" ]]; then
+    echo "==> Downloading ${IQ2_XXS_FILE} (10.00 GiB) from https://huggingface.co/${UNSLOTH_REPO} ..."
+    curl_hf_file "$UNSLOTH_REPO" "$IQ2_XXS_FILE" "$INSTALL_DIR/gguf/${IQ2_XXS_FILE}"
+  else
+    echo "==> Found existing $INSTALL_DIR/gguf/${IQ2_XXS_FILE}; verifying checksum..."
+  fi
 fi
-
-# 1. Download binary, scripts, checksums, and optional extras from Glimmer15-Blood repo
-CORE_INCLUDES=(
-  "bin/blood_cpp"
-  "scripts/*"
-  "SHA256SUMS"
-  "REPORT.md"
-)
-if [[ "$WITH_MMPROJ" == "yes" ]]; then
-  CORE_INCLUDES+=("gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf")
-fi
-if [[ "$WITH_DFLASH" == "yes" ]]; then
-  CORE_INCLUDES+=("gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
-fi
-
-CORE_ARGS=("download" "$REPO" "--local-dir" "$INSTALL_DIR")
-for pat in "${CORE_INCLUDES[@]}"; do
-  CORE_ARGS+=("--include" "$pat")
-done
-
-echo "==> Downloading Blood + Metal engine & scripts from https://huggingface.co/${REPO} ..."
-"$DL_BIN" "${CORE_ARGS[@]}"
-
-# 2. Download Unsloth's 10.00 GiB UD-IQ2_XXS weights directly into $INSTALL_DIR/gguf/
-echo "==> Downloading ${IQ2_XXS_FILE} (10.00 GiB) from https://huggingface.co/${UNSLOTH_REPO} ..."
-"$DL_BIN" download "$UNSLOTH_REPO" \
-  --local-dir "$INSTALL_DIR/gguf" \
-  --include "$IQ2_XXS_FILE"
 
 chmod +x "$INSTALL_DIR/bin/blood_cpp" "$INSTALL_DIR/scripts/"*.sh "$INSTALL_DIR/scripts/verify_live.py"
+[[ -f "$INSTALL_DIR/scripts/glimmer15-blood" ]] && chmod +x "$INSTALL_DIR/scripts/glimmer15-blood"
 xattr -d com.apple.quarantine "$INSTALL_DIR/bin/blood_cpp" 2>/dev/null || true
 
 if (( VERIFY_CHECKSUMS == 1 )) && [[ -f "$INSTALL_DIR/SHA256SUMS" ]]; then
@@ -141,11 +169,10 @@ ${OLD_Q2_TIP}
 Start the 16 GB Edition Metal server (~10.24 GiB GPU alloc, prefill_chunk=128, 32K paged KV):
   ${INSTALL_DIR}/scripts/start-server-16gb.sh
 
-Connect OpenCode / OpenAI clients:
-  Base URL: http://127.0.0.1:8000/v1
-  Model:    muse-glimmer-1.5-30b-rlm
+Or with Ollama auto-discovery on port 11434 (for Open WebUI, Zed, Continue, etc.):
+  ${INSTALL_DIR}/scripts/start-server-16gb.sh --ollama
 
-Quick live check:
-  curl -s http://127.0.0.1:8000/v1/models
+Auto-configure OpenCode:
+  ${INSTALL_DIR}/scripts/glimmer15-blood setup-opencode
 
 EOF

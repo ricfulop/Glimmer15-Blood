@@ -84,7 +84,34 @@ Measured on **Apple M5 Max** on top of the Metal 4 NAX + DDTree-16 baseline (`f0
 
 ## Quickstart & Install Instructions (Apple Silicon macOS)
 
-### Dedicated 16 GB Mac Edition (`10.24 GiB` GPU Footprint — Zero Swap Thrash)
+Zero Python, zero PyTorch, zero Unsloth, and zero `huggingface_hub` required — pick whichever workflow you prefer. Every option automatically detects your Mac's unified memory (**16 GB**, **24 GB**, **32 GB**, or **64–128 GB**), picks the right quantization and engine config, and exposes **both OpenAI (`/v1/*`) and Ollama (`/api/*`) APIs** simultaneously.
+
+### Option 1: Native macOS Menu Bar App (`Glimmer15-Blood.dmg`, `2.1 MB`) — Zero Terminal
+
+Download [`Glimmer15-Blood.dmg`](https://github.com/ricfulop/Glimmer15-Blood/releases/latest/download/Glimmer15-Blood.dmg) (also hosted on [Hugging Face](https://huggingface.co/ric-fulop/Glimmer15-Blood/resolve/main/Glimmer15-Blood.dmg)), drag **Glimmer15-Blood** into **Applications**, and launch it:
+- Auto-detects Apple Silicon GPU, unified memory, and macOS Metal working-set limit (`10.67 GiB` on 16 GB Macs).
+- One-click **Download & Start** with native progress bar and SHA-256 verification (pulls `UD-IQ2_XXS` for 16 GB Macs or `UD-Q2_K_XL` + DFlash-2 + Vision for 24 GB+ Macs).
+- Live GPU memory gauge (`gpu_alloc / working_set`), **Ollama Auto-Discovery (port 11434)** toggle, **Launch at Login**, and one-click **Setup OpenCode**.
+
+*(First launch note: the `.app` is ad-hoc signed; if macOS prompts, right-click → Open or run `xattr -dr com.apple.quarantine /Applications/Glimmer15-Blood.app`.)*
+
+### Option 2: Homebrew + `brew services` (Closest to Ollama CLI)
+
+```bash
+brew install ricfulop/tap/glimmer15-blood
+
+# Auto-downloads optimal quant for your Mac (16 / 24 / 32 / 128 GB) & starts OpenAI + Ollama APIs
+glimmer15-blood up --ollama
+
+# Auto-configure OpenCode (~/.config/opencode/opencode.json)
+glimmer15-blood setup-opencode
+
+# Check live GPU allocation, quant, and endpoints (or run as a background macOS service)
+glimmer15-blood status
+brew services start glimmer15-blood
+```
+
+### Option 3: Dedicated 16 GB Mac Edition (`10.24 GiB` GPU Footprint — Zero Swap Thrash)
 
 On 16 GB Apple Silicon Macs, macOS caps the default Metal GPU working set (`recommendedMaxWorkingSetSize`) at **`10.67 GiB`** (`2/3` of RAM). Standard `12.44 GB` `UD-Q2_K_XL` weights exceed that ceiling and trigger Metal page-table thrashing on every token.
 
@@ -95,20 +122,16 @@ The **16 GB Edition** fixes this by combining:
 Total GPU allocation is **`10.24 GiB` on M1–M4** (`10.26 GiB` on M5) at boot and **`10.35 GiB` at full 32K context** — staying **`>320–430 MiB` below `10.67 GiB`** with no `sudo sysctl` tweaks needed.
 
 ```bash
-# Install 16 GB Edition (downloads engine + 10.00 GiB UD-IQ2_XXS weights)
-git clone https://github.com/ricfulop/Glimmer15-Blood.git
-cd Glimmer15-Blood
-./scripts/install-16gb.sh
+# One-line zero-Python install (uses hf CLI if present, else resumable curl)
+curl -fsSL https://raw.githubusercontent.com/ricfulop/Glimmer15-Blood/main/scripts/install-16gb.sh | bash
 
-# Launch 16 GB Edition server
-~/models/glimmer15-blood/scripts/start-server-16gb.sh
+# Launch 16 GB Edition server (add --ollama to also expose port 11434)
+~/models/glimmer15-blood/scripts/start-server-16gb.sh --ollama
 ```
 
-> Or run without cloning via `curl -fsSL https://raw.githubusercontent.com/ricfulop/Glimmer15-Blood/main/scripts/install-16gb.sh | bash`. Pass `--with-mmproj` to include on-demand ViT-G/14 vision (`0 B` idle VRAM).
+> Pass `--with-mmproj` to include on-demand ViT-G/14 vision (`0 B` idle VRAM).
 
-### Option A: Standard One-Command Turnkey Install (Auto-Detects 16 / 24 / 32 / 64–128 GB)
-
-Requires `huggingface_hub` (`pip install -U huggingface_hub` or `brew install huggingface-cli`):
+### Option 4: Standard Shell Installer (Auto-Detects 16 / 24 / 32 / 64–128 GB)
 
 ```bash
 git clone https://github.com/ricfulop/Glimmer15-Blood.git
@@ -118,33 +141,28 @@ cd Glimmer15-Blood
 
 What `scripts/install.sh` does automatically:
 1. Detects your Mac's unified memory (`16 GB`, `24 GB`, `32 GB`, or `64–128 GB`).
-2. On **16 GB Macs**, installs the **16 GB Edition** (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, `10.00 GiB` from Unsloth); on **24 GB+ Macs**, downloads `Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf`, `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` from [`ric-fulop/MIT-CBA-Glimmer15-Blood`](https://huggingface.co/ric-fulop/MIT-CBA-Glimmer15-Blood) into `~/models/glimmer15-blood`.
+2. On **16 GB Macs**, installs the **16 GB Edition** (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, `10.00 GiB` from Unsloth); on **24 GB+ Macs**, downloads `Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf`, `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` from [`ric-fulop/MIT-CBA-Glimmer15-Blood`](https://huggingface.co/ric-fulop/MIT-CBA-Glimmer15-Blood) into `~/models/glimmer15-blood` (using `hf` if installed, or built-in resumable `curl` with zero Python).
 3. Verifies every downloaded file against [`SHA256SUMS`](SHA256SUMS), clears macOS quarantine on `bin/blood_cpp`, and runs `blood_cpp selfcheck` across all 17 GGML quantization kernels.
 
-### Option B: Start the OpenAI-Compatible Metal Server
+### Launching Manually & Ollama Auto-Discovery
 
 ```bash
-~/models/glimmer15-blood/scripts/start-server.sh
-```
+# Auto-selects 16gb / 24gb / 32gb / 128gb (add --ollama for simultaneous port 11434 discovery)
+~/models/glimmer15-blood/scripts/start-server.sh --ollama
 
-`start-server.sh` automatically selects `16gb`, `24gb`, `32gb`, or `128gb`, or you can override explicitly:
+# Or force a specific profile:
+~/models/glimmer15-blood/scripts/start-server-16gb.sh                   # 16 GB Edition (10.24 GiB)
+~/models/glimmer15-blood/scripts/start-server.sh --profile 24gb         # 24 GB (DFlash-2 + 4-batch)
+~/models/glimmer15-blood/scripts/start-server.sh --profile 32gb         # 32 GB (DFlash-2 + 8-batch + 64K)
+~/models/glimmer15-blood/scripts/start-server.sh --profile 128gb        # 64–128 GB (DFlash-2 + 8-batch + 256K)
 
-```bash
-# Force 16 GB Edition (10.24 GiB steady-state, UD-IQ2_XXS, prefill_chunk=128, 32K paged KV, 4-slot disk LRU)
-~/models/glimmer15-blood/scripts/start-server-16gb.sh
-
-# Force 24 GB profile (UD-Q2_K_XL + DFlash-2 + 4-client continuous batching + 32K paged KV + 8-slot disk LRU)
-~/models/glimmer15-blood/scripts/start-server.sh --profile 24gb
-
-# Force 32 GB profile (UD-Q2_K_XL + DFlash-2 + 8-client continuous batching + 64K paged KV + 8-slot disk LRU)
-~/models/glimmer15-blood/scripts/start-server.sh --profile 32gb
-
-# Force 128 GB profile (UD-Q2_K_XL + DFlash-2 + 8-client continuous batching + 256K paged KV)
-~/models/glimmer15-blood/scripts/start-server.sh --profile 128gb
-
-# Use a custom 4-bit GGUF on a 32 GB+ Mac (e.g., UD-Q4_K_XL or INT4-Q4_K)
+# Custom 4-bit GGUF on 32 GB+ Macs (e.g., UD-Q4_K_XL or INT4-Q4_K)
 ~/models/glimmer15-blood/scripts/start-server.sh --model /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
 ```
+
+Every running server exposes both:
+- **OpenAI API (`http://127.0.0.1:8000/v1`)**: `GET /v1/models`, `POST /v1/chat/completions` (SSE + JSON, tools, reasoning, vision).
+- **Ollama API (`http://127.0.0.1:8000/api/*` and optional `http://127.0.0.1:11434`)**: `GET /api/version`, `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `POST /api/chat` (NDJSON streaming + JSON, thinking, tools) — so **Open WebUI, Zed, Continue, Cline, Raycast, and Enchanted** auto-discover `muse-glimmer-1.5-30b-rlm:latest` while running 100% on our Blood + Metal 4 engine!
 
 ### Verify Live & Run Native Blood RLM Agent
 
@@ -198,13 +216,15 @@ BLOOD_TOOLCHAIN=0.0.22 blood build bcpp.main --release -o bin/blood_cpp
   --dflash ~/models/glimmer15-blood/gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
-## Connecting OpenAI-Compatible Clients
+## Connecting OpenAI- or Ollama-Compatible Clients
 
-Point **Prime Agent**, **OpenResearch**, **OpenCode**, **T3 Code**, **VS Code**, **Cursor**, or `curl` at:
-
-- **Base URL:** `http://127.0.0.1:8000/v1`
-- **Model ID:** `muse-glimmer-1.5-30b-rlm`
-- **API Key:** `local`
+- **OpenCode:** run `glimmer15-blood setup-opencode` (or click **Setup OpenCode** in the menu bar app).
+- **OpenAI-compatible clients** (**Prime Agent**, **OpenResearch**, **OpenCode**, **T3 Code**, **VS Code**, **Cursor**, `curl`):
+  - **Base URL:** `http://127.0.0.1:8000/v1`
+  - **Model ID:** `muse-glimmer-1.5-30b-rlm`
+  - **API Key:** `local`
+- **Ollama-compatible clients** (**Open WebUI**, **Zed**, **Continue**, **Cline**, **Raycast**, **Enchanted**):
+  - Start with `--ollama` (or enable **Ollama Auto-Discovery** in the menu bar app) -> auto-detected at `http://127.0.0.1:11434` as `muse-glimmer-1.5-30b-rlm:latest` (also available on `http://127.0.0.1:8000/api/*`).
 
 ## Attribution & License
 

@@ -1,8 +1,10 @@
-/// Localhost OpenAI-compatible HTTP/1.1 + SSE inference server for Muse Glimmer 1.5.
+/// Localhost OpenAI + Ollama-compatible HTTP/1.1 + SSE/NDJSON inference server for Muse Glimmer 1.5.
 /// Endpoints:
-///   GET  /health
+///   GET  /health, /
 ///   GET  /v1/models
-///   POST /v1/chat/completions  (streaming SSE + non-streaming JSON, reasoning_effort, atem tools, on-demand vision)
+///   POST /v1/chat/completions  (OpenAI SSE + JSON, reasoning_effort, atem tools, on-demand vision)
+///   GET  /api/version, /api/tags, /api/ps
+///   POST /api/show, /api/chat  (Ollama discovery + NDJSON/JSON chat for Open WebUI, Zed, Continue, etc.)
 namespace bcpp
 
 pub struct ServeConfig {
@@ -15,12 +17,36 @@ pub struct ServeConfig {
     pub model_name: str
     pub host: str
     pub port: u16
+    pub ollama_port: u16
     pub max_prefix: u32
     pub max_tail: u32
     pub max_batch: u32
     pub prefill_chunk: u32
     pub prefix_cache_slots: u32
     pub prefix_cache_dir: str
+}
+
+priv struct ServerMeta {
+    model_bytes: u64
+    gpu_alloc_bytes: u64
+    working_set_bytes: u64
+    prefill_chunk: u32
+    quant_label: str
+    d_model: u32
+    metal4_nax: bool
+}
+
+priv fn infer_quant_label(path: str) -> str {
+    if path.contains("IQ2_XXS") { return "UD-IQ2_XXS" }
+    if path.contains("IQ2_XS") { return "UD-IQ2_XS" }
+    if path.contains("Q2_K_XL") { return "UD-Q2_K_XL" }
+    if path.contains("Q4_K_XL") { return "UD-Q4_K_XL" }
+    if path.contains("IQ3_XXS") { return "IQ3_XXS" }
+    if path.contains("IQ3_S") { return "IQ3_S" }
+    if path.contains("Q4_K") { return "Q4_K" }
+    if path.contains("Q6_K") { return "Q6_K" }
+    if path.contains("Q8_0") { return "Q8_0" }
+    "GGUF"
 }
 
 priv struct PrefixSlot {
@@ -184,12 +210,213 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpReq> needs { std.sys.Net 
 }
 
 priv fn send_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } fails { GpuError } {
-    let resp = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let resp = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
     send_all(fd, resp)?
 }
 
+priv fn send_cors_preflight(fd: std.os.Fd) needs { std.sys.Net } fails { GpuError } {
+    send_all(fd, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+}
+
 priv fn send_sse_headers(fd: std.os.Fd) needs { std.sys.Net } fails { GpuError } {
-    send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?
+    send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?
+}
+
+priv fn send_ollama_headers(fd: std.os.Fd) needs { std.sys.Net } fails { GpuError } {
+    send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?
+}
+
+priv fn write_ollama_tool_calls(mut w: std.json.Writer, calls: [ToolCall]) {
+    w.key("tool_calls")
+    w.begin_array()
+    for tc in calls {
+        w.begin_object()
+        w.key("function")
+        w.begin_object()
+        w.field_str("name", tc.name)
+        let raw_ok = try { w.field_raw("arguments", tc.arguments)?; true } catch {
+            std.json.Bad { .. } => false
+        }
+        if !raw_ok {
+            w.key("arguments")
+            w.begin_object()
+            w.field_str("raw", tc.arguments)
+            w.end_object()
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn send_ollama_chunk(fd: std.os.Fd, model_name: str, reasoning_delta: str, content_delta: str) needs { std.sys.Net } fails { GpuError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_name)
+    w.field_str("created_at", "2026-12-28T00:00:00Z")
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_str("content", content_delta)
+    if !reasoning_delta.is_empty() { w.field_str("thinking", reasoning_delta) }
+    w.end_object()
+    w.field_bool("done", false)
+    w.end_object()
+    send_all(fd, "${w.finish()}\n")?
+}
+
+priv fn send_ollama_done(fd: std.os.Fd, model_name: str, calls: [ToolCall], prompt_toks: u64, comp_toks: u64) needs { std.sys.Net } fails { GpuError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_name)
+    w.field_str("created_at", "2026-12-28T00:00:00Z")
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_str("content", "")
+    if !calls.is_empty() { write_ollama_tool_calls(mut w, calls) }
+    w.end_object()
+    w.field_bool("done", true)
+    w.field_str("done_reason", "stop")
+    w.field_u64("prompt_eval_count", prompt_toks)
+    w.field_u64("eval_count", comp_toks)
+    w.end_object()
+    send_all(fd, "${w.finish()}\n")?
+}
+
+priv fn build_ollama_completion_json(model_name: str, p: AssistantParser, prompt_toks: u64, comp_toks: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model_name)
+    w.field_str("created_at", "2026-12-28T00:00:00Z")
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    if !p.reasoning.is_empty() { w.field_str("thinking", p.reasoning) }
+    w.field_str("content", p.content)
+    if !p.tool_calls.is_empty() { write_ollama_tool_calls(mut w, p.tool_calls) }
+    w.end_object()
+    w.field_bool("done", true)
+    w.field_str("done_reason", "stop")
+    w.field_u64("prompt_eval_count", prompt_toks)
+    w.field_u64("eval_count", comp_toks)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_health_json(cfg: ServeConfig, meta: ServerMeta) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "ok")
+    w.field_str("engine", "glimmer15-blood")
+    w.field_str("model", cfg.model_name)
+    w.field_str("quant", meta.quant_label)
+    w.field_u64("gpu_alloc_mib", meta.gpu_alloc_bytes / 1048576)
+    w.field_u64("working_set_mib", meta.working_set_bytes / 1048576)
+    w.field_u64("prefill_chunk", meta.prefill_chunk.to_u64())
+    w.field_u64("max_prefix", cfg.max_prefix.to_u64())
+    w.field_u64("max_batch", cfg.max_batch.to_u64())
+    w.field_bool("metal4_nax", meta.metal4_nax)
+    w.field_bool("dflash", !cfg.dflash_path.is_empty())
+    w.field_bool("mmproj", !cfg.mmproj_path.is_empty())
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_ollama_tags_json(model_name: str, model_bytes: u64, quant_label: str) -> str {
+    let tag_name = "${model_name}:latest"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("models")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("name", tag_name)
+    w.field_str("model", tag_name)
+    w.field_str("modified_at", "2026-12-28T00:00:00Z")
+    w.field_u64("size", model_bytes)
+    w.field_str("digest", "glimmer15blood00000000000000000000000000000000000000000000000000")
+    w.key("details")
+    w.begin_object()
+    w.field_str("parent_model", "")
+    w.field_str("format", "gguf")
+    w.field_str("family", "glimmer")
+    w.key("families")
+    w.begin_array()
+    w.str("glimmer")
+    w.end_array()
+    w.field_str("parameter_size", "30B")
+    w.field_str("quantization_level", quant_label)
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_ollama_ps_json(model_name: str, gpu_alloc_bytes: u64, quant_label: str) -> str {
+    let tag_name = "${model_name}:latest"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("models")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("name", tag_name)
+    w.field_str("model", tag_name)
+    w.field_u64("size", gpu_alloc_bytes)
+    w.field_u64("size_vram", gpu_alloc_bytes)
+    w.field_str("digest", "glimmer15blood00000000000000000000000000000000000000000000000000")
+    w.field_str("expires_at", "2099-01-01T00:00:00Z")
+    w.key("details")
+    w.begin_object()
+    w.field_str("parent_model", "")
+    w.field_str("format", "gguf")
+    w.field_str("family", "glimmer")
+    w.key("families")
+    w.begin_array()
+    w.str("glimmer")
+    w.end_array()
+    w.field_str("parameter_size", "30B")
+    w.field_str("quantization_level", quant_label)
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_ollama_show_json(max_prefix: u32, d_model: u32, quant_label: str, has_vision: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("modelfile", "# Glimmer15-Blood native Blood + Metal 4 engine")
+    w.field_str("parameters", "num_ctx $max_prefix")
+    w.field_str("template", "glimmer-1.5")
+    w.key("details")
+    w.begin_object()
+    w.field_str("parent_model", "")
+    w.field_str("format", "gguf")
+    w.field_str("family", "glimmer")
+    w.key("families")
+    w.begin_array()
+    w.str("glimmer")
+    w.end_array()
+    w.field_str("parameter_size", "30B")
+    w.field_str("quantization_level", quant_label)
+    w.end_object()
+    w.key("model_info")
+    w.begin_object()
+    w.field_str("general.architecture", "glimmer")
+    w.field_u64("glimmer.context_length", max_prefix.to_u64())
+    w.field_u64("glimmer.embedding_length", d_model.to_u64())
+    w.end_object()
+    w.key("capabilities")
+    w.begin_array()
+    w.str("completion")
+    w.str("tools")
+    w.str("thinking")
+    if has_vision { w.str("vision") }
+    w.end_array()
+    w.end_object()
+    w.finish()
 }
 
 priv fn send_sse_chunk(fd: std.os.Fd, model_name: str, reasoning_delta: str, content_delta: str, finish_reason: str) needs { std.sys.Net } fails { GpuError } {
@@ -543,6 +770,7 @@ priv fn prefill_chat_prompt(g: Gpu, mut gr: Graph, mut pc: PrefixCache, mut vc: 
 
 priv struct ParsedChat {
     stream: bool
+    ollama_mode: bool
     max_tokens: u64
     sp: SampleParams
     cp: ChatPrompt
@@ -553,16 +781,23 @@ priv struct ParsedChat {
     json_keys: Vec<str>
 }
 
-/// Reads an HTTP request on `fd`. Answers `/health`, `/v1/models`, 400/404 immediately and returns `.None`;
-/// for valid `POST /v1/chat/completions`, returns `.Some(ParsedChat)` leaving `fd` open for inference.
-priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: ServeConfig) -> Option<ParsedChat> needs { std.sys.Net } fails { GpuError } {
+/// Reads an HTTP request on `fd`. Answers OpenAI (`/health`, `/v1/models`) and Ollama
+/// (`/api/version`, `/api/tags`, `/api/ps`, `/api/show`) discovery endpoints immediately and returns `.None`;
+/// for valid `POST /v1/chat/completions` or `POST /api/chat`, returns `.Some(ParsedChat)` leaving `fd` open.
+priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: ServeConfig, meta: ServerMeta) -> Option<ParsedChat> needs { std.sys.Net } fails { GpuError } {
     let .Some(req) = read_http_request(fd)? else { return .None }
+    let qpos = req.path.find("?") catch { NotFound { .. } => req.path.len() }
+    let path = req.path[0..qpos].clone()
 
-    if req.method == "GET" && (req.path == "/health" || req.path == "/") {
-        send_json(fd, "200 OK", "{\"status\": \"ok\"}")?
+    if req.method == "OPTIONS" {
+        send_cors_preflight(fd)?
         return .None
     }
-    if req.method == "GET" && req.path == "/v1/models" {
+    if req.method == "GET" && (path == "/health" || path == "/") {
+        send_json(fd, "200 OK", build_health_json(cfg, meta))?
+        return .None
+    }
+    if req.method == "GET" && path == "/v1/models" {
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("object", "list")
@@ -579,7 +814,24 @@ priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: Serve
         send_json(fd, "200 OK", w.finish())?
         return .None
     }
-    if req.method != "POST" || req.path != "/v1/chat/completions" {
+    if req.method == "GET" && path == "/api/version" {
+        send_json(fd, "200 OK", "{\"version\":\"0.6.8-glimmer-blood\"}")?
+        return .None
+    }
+    if req.method == "GET" && path == "/api/tags" {
+        send_json(fd, "200 OK", build_ollama_tags_json(cfg.model_name, meta.model_bytes, meta.quant_label))?
+        return .None
+    }
+    if req.method == "GET" && path == "/api/ps" {
+        send_json(fd, "200 OK", build_ollama_ps_json(cfg.model_name, meta.gpu_alloc_bytes, meta.quant_label))?
+        return .None
+    }
+    if req.method == "POST" && path == "/api/show" {
+        send_json(fd, "200 OK", build_ollama_show_json(cfg.max_prefix, meta.d_model, meta.quant_label, !cfg.mmproj_path.is_empty()))?
+        return .None
+    }
+    let ollama_mode = req.method == "POST" && path == "/api/chat"
+    if req.method != "POST" || (path != "/v1/chat/completions" && !ollama_mode) {
         send_json(fd, "404 Not Found", "{\"error\": {\"message\": \"not found\"}}")?
         return .None
     }
@@ -594,15 +846,31 @@ priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: Serve
         send_json(fd, "400 Bad Request", "{\"error\": {\"message\": \"missing messages\"}}")?
         return .None
     }
-    let stream = if root.get_view("stream") is .Some(sv) { sv.as_bool() ?? false } else { false }
+    let stream = if root.get_view("stream") is .Some(sv) { sv.as_bool() ?? ollama_mode } else { ollama_mode }
+    let opts = root.get_view("options")
     let max_tokens_u64 = if root.get_view("max_tokens") is .Some(mv) {
         mv.as_u64() ?? 512
     } else if root.get_view("max_completion_tokens") is .Some(mv) {
         mv.as_u64() ?? 512
+    } else if opts is .Some(ov) && ov.get_view("num_predict") is .Some(np) {
+        let np_i = np.as_i64() ?? 512
+        if np_i <= 0 { 2048u64 } else { np_i.to_u64() }
     } else { 512 }
-    let temp = if root.get_view("temperature") is .Some(tv) { (tv.as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
-    let top_p = if root.get_view("top_p") is .Some(pv) { (pv.as_f64() ?? 0.95).to_f32() } else { 0.95f32 }
-    let top_k = if root.get_view("top_k") is .Some(kv) { (kv.as_u64() ?? 40).to_u32() } else { 40u32 }
+    let temp = if root.get_view("temperature") is .Some(tv) {
+        (tv.as_f64() ?? 0.0).to_f32()
+    } else if opts is .Some(ov) && ov.get_view("temperature") is .Some(tv) {
+        (tv.as_f64() ?? 0.0).to_f32()
+    } else { 0.0f32 }
+    let top_p = if root.get_view("top_p") is .Some(pv) {
+        (pv.as_f64() ?? 0.95).to_f32()
+    } else if opts is .Some(ov) && ov.get_view("top_p") is .Some(pv) {
+        (pv.as_f64() ?? 0.95).to_f32()
+    } else { 0.95f32 }
+    let top_k = if root.get_view("top_k") is .Some(kv) {
+        (kv.as_u64() ?? 40).to_u32()
+    } else if opts is .Some(ov) && ov.get_view("top_k") is .Some(kv) {
+        (kv.as_u64() ?? 40).to_u32()
+    } else { 40u32 }
     let effort: str = if root.get_view("reasoning_effort") is .Some(ev) {
         ev.as_str() ?? "xhigh"
     } else if root.get_view("reasoning") is .Some(rv) {
@@ -634,6 +902,7 @@ priv fn parse_incoming_chat(fd: std.os.Fd, tok: Tokenizer, c: Config, cfg: Serve
     }
     .Some(ParsedChat {
         stream: stream,
+        ollama_mode: ollama_mode,
         max_tokens: max_tokens_u64,
         sp: sp,
         cp: cp,
@@ -652,14 +921,14 @@ priv fn close_all_fds(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
 }
 
 /// Drains immediately available queued connections from `listener` (non-blocking) up to `max_total`.
-priv fn drain_nonblocking(listener: std.os.Fd, mut q_fds: Vec<std.os.Fd>, mut q_reqs: Vec<ParsedChat>, max_total: u64, tok: Tokenizer, c: Config, cfg: ServeConfig) needs { std.sys.Net, std.sys.Stdio } {
+priv fn drain_nonblocking(listener: std.os.Fd, mut q_fds: Vec<std.os.Fd>, mut q_reqs: Vec<ParsedChat>, max_total: u64, tok: Tokenizer, c: Config, cfg: ServeConfig, meta: ServerMeta) needs { std.sys.Net, std.sys.Stdio } {
     let _nb = try std.sys.Net.set_nonblocking(listener, true)
     while q_reqs.len() < max_total {
         let client = try { std.sys.Net.accept(listener)? } catch {
             std.sys.IoError { .. } => break
         }
         let _bl = try std.sys.Net.set_nonblocking(client, false)
-        let parsed = try { parse_incoming_chat(client, tok, c, cfg)? } catch {
+        let parsed = try { parse_incoming_chat(client, tok, c, cfg, meta)? } catch {
             GpuError { message } => {
                 std.sys.Stdio.eprintln("parse error: $message")
                 .None
@@ -729,7 +998,11 @@ priv fn run_batched_chat(fds: [std.os.Fd], reqs: [ParsedChat], mut gr: Graph, mu
         tail_pos.push(0)
         seeds.push(sm.next_u64())
         if reqs[a].stream {
-            let _ok = try send_sse_headers(fds[a])
+            if reqs[a].ollama_mode {
+                let _ok = try send_ollama_headers(fds[a])
+            } else {
+                let _ok = try send_sse_headers(fds[a])
+            }
         }
     }
 
@@ -853,26 +1126,41 @@ priv fn run_batched_chat(fds: [std.os.Fd], reqs: [ParsedChat], mut gr: Graph, mu
                 grammars[a].push_token(next_id, nb, c)
                 let stream_ok = true
                 if reqs[a].stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
-                    stream_ok = try { send_sse_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content, "")?; true } catch { GpuError { .. } => false }
+                    stream_ok = if reqs[a].ollama_mode {
+                        try { send_ollama_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content)?; true } catch { GpuError { .. } => false }
+                    } else {
+                        try { send_sse_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content, "")?; true } catch { GpuError { .. } => false }
+                    }
                 }
                 if !stream_ok || is_eog(c, next_id) || comp_toks[a].to_u32() >= max_toks[a] {
                     done[a] = true
                     let fin = parsers[a].finish()
                     if reqs[a].stream {
                         if stream_ok {
-                            if !fin.reasoning.is_empty() || !fin.content.is_empty() {
-                                let _e1 = try send_sse_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content, "")
-                            }
-                            if !parsers[a].tool_calls.is_empty() {
-                                let _e2 = try send_sse_tool_calls(fds[a], cfg.model_name, parsers[a].tool_calls)
+                            if reqs[a].ollama_mode {
+                                if !fin.reasoning.is_empty() || !fin.content.is_empty() {
+                                    let _e1 = try send_ollama_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content)
+                                }
+                                let _e2 = try send_ollama_done(fds[a], cfg.model_name, parsers[a].tool_calls, seqs[a].len(), comp_toks[a])
                             } else {
-                                let _e3 = try send_sse_chunk(fds[a], cfg.model_name, "", "", "stop")
+                                if !fin.reasoning.is_empty() || !fin.content.is_empty() {
+                                    let _e1 = try send_sse_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content, "")
+                                }
+                                if !parsers[a].tool_calls.is_empty() {
+                                    let _e2 = try send_sse_tool_calls(fds[a], cfg.model_name, parsers[a].tool_calls)
+                                } else {
+                                    let _e3 = try send_sse_chunk(fds[a], cfg.model_name, "", "", "stop")
+                                }
+                                let _e4 = try send_sse_usage(fds[a], cfg.model_name, seqs[a].len(), reused.to_u64(), comp_toks[a])
+                                let _e5 = try send_all(fds[a], "data: [DONE]\n\n")
                             }
-                            let _e4 = try send_sse_usage(fds[a], cfg.model_name, seqs[a].len(), reused.to_u64(), comp_toks[a])
-                            let _e5 = try send_all(fds[a], "data: [DONE]\n\n")
                         }
                     } else {
-                        let body = build_completion_json(cfg.model_name, parsers[a], seqs[a].len(), reused.to_u64(), comp_toks[a])
+                        let body = if reqs[a].ollama_mode {
+                            build_ollama_completion_json(cfg.model_name, parsers[a], seqs[a].len(), comp_toks[a])
+                        } else {
+                            build_completion_json(cfg.model_name, parsers[a], seqs[a].len(), reused.to_u64(), comp_toks[a])
+                        }
                         let _e6 = try send_json(fds[a], "200 OK", body)
                     }
                     let _sw = try std.sys.Net.shutdown_write(fds[a])
@@ -914,7 +1202,11 @@ priv fn run_batched_chat(fds: [std.os.Fd], reqs: [ParsedChat], mut gr: Graph, mu
                     let delta = parsers[a].push_token(next_id, nb, c)
                     grammars[a].push_token(next_id, nb, c)
                     if reqs[a].stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
-                        stream_ok = try { send_sse_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content, "")?; true } catch { GpuError { .. } => false }
+                        stream_ok = if reqs[a].ollama_mode {
+                            try { send_ollama_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content)?; true } catch { GpuError { .. } => false }
+                        } else {
+                            try { send_sse_chunk(fds[a], cfg.model_name, delta.reasoning, delta.content, "")?; true } catch { GpuError { .. } => false }
+                        }
                     }
                     if !stream_ok || is_eog(c, next_id) || comp_toks[a].to_u32() >= max_toks[a] {
                         finished = true
@@ -932,19 +1224,30 @@ priv fn run_batched_chat(fds: [std.os.Fd], reqs: [ParsedChat], mut gr: Graph, mu
                     let fin = parsers[a].finish()
                     if reqs[a].stream {
                         if stream_ok {
-                            if !fin.reasoning.is_empty() || !fin.content.is_empty() {
-                                let _e1 = try send_sse_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content, "")
-                            }
-                            if !parsers[a].tool_calls.is_empty() {
-                                let _e2 = try send_sse_tool_calls(fds[a], cfg.model_name, parsers[a].tool_calls)
+                            if reqs[a].ollama_mode {
+                                if !fin.reasoning.is_empty() || !fin.content.is_empty() {
+                                    let _e1 = try send_ollama_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content)
+                                }
+                                let _e2 = try send_ollama_done(fds[a], cfg.model_name, parsers[a].tool_calls, seqs[a].len(), comp_toks[a])
                             } else {
-                                let _e3 = try send_sse_chunk(fds[a], cfg.model_name, "", "", "stop")
+                                if !fin.reasoning.is_empty() || !fin.content.is_empty() {
+                                    let _e1 = try send_sse_chunk(fds[a], cfg.model_name, fin.reasoning, fin.content, "")
+                                }
+                                if !parsers[a].tool_calls.is_empty() {
+                                    let _e2 = try send_sse_tool_calls(fds[a], cfg.model_name, parsers[a].tool_calls)
+                                } else {
+                                    let _e3 = try send_sse_chunk(fds[a], cfg.model_name, "", "", "stop")
+                                }
+                                let _e4 = try send_sse_usage(fds[a], cfg.model_name, seqs[a].len(), reused.to_u64(), comp_toks[a])
+                                let _e5 = try send_all(fds[a], "data: [DONE]\n\n")
                             }
-                            let _e4 = try send_sse_usage(fds[a], cfg.model_name, seqs[a].len(), reused.to_u64(), comp_toks[a])
-                            let _e5 = try send_all(fds[a], "data: [DONE]\n\n")
                         }
                     } else {
-                        let body = build_completion_json(cfg.model_name, parsers[a], seqs[a].len(), reused.to_u64(), comp_toks[a])
+                        let body = if reqs[a].ollama_mode {
+                            build_ollama_completion_json(cfg.model_name, parsers[a], seqs[a].len(), comp_toks[a])
+                        } else {
+                            build_completion_json(cfg.model_name, parsers[a], seqs[a].len(), reused.to_u64(), comp_toks[a])
+                        }
                         let _e6 = try send_json(fds[a], "200 OK", body)
                     }
                     let _sw = try std.sys.Net.shutdown_write(fds[a])
@@ -991,6 +1294,22 @@ pub fn serve(cfg: ServeConfig) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sy
     }
     defer std.sys.Net.close_quiet(move listener)
 
+    let extra_listeners: Vec<std.os.Fd> = []
+    defer close_all_fds(move extra_listeners)
+    if cfg.ollama_port > 0 && cfg.ollama_port != cfg.port {
+        let o_addr = std.sys.SocketAddr.V4 { ip: ip, port: cfg.ollama_port }
+        let _ol_ok = try {
+            let ol = std.sys.Net.listen(o_addr, std.sys.ListenOptions {})?
+            extra_listeners.push(move ol)
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("note: could not bind optional Ollama port ${cfg.host}:${cfg.ollama_port} (already in use?); Ollama endpoints remain available on http://${cfg.host}:${cfg.port}/api/*")
+                false
+            }
+        }
+    }
+
     let sm = Sampler.from_os_with_mode(cfg.spec_mode)
     let pc = PrefixCache.new(cfg.prefix_cache_slots, cfg.prefix_cache_dir)
     let vc = VisionCache.new(16)
@@ -998,7 +1317,17 @@ pub fn serve(cfg: ServeConfig) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sy
     let df_desc = if use_df { "${cfg.dflash_path} (n_draft=${dfs[0].n_draft}, tree=${dfs[0].tree_budget}, spec=${cfg.spec_mode.name()})" } else { "disabled" }
     let gpu_alloc_bytes = g.info(2)
     let ws_bytes = g.info(1)
-    std.sys.Stdio.eprintln("glimmer-blood server listening on http://${cfg.host}:${cfg.port} | model=${cfg.model_name} | metal4_nax=${g.has_metal4_nax()} | max_prefix=${cfg.max_prefix} | max_tail=${cfg.max_tail} | max_batch=$max_batch | prefill_chunk=${gr.prefill_chunk} | kv=${(gr.kv_bytes() + df_kv) / 1048576} MiB | gpu_alloc=${gpu_alloc_bytes / 1048576} MiB | working_set=${ws_bytes / 1048576} MiB | lru_slots=${cfg.prefix_cache_slots} | dflash=$df_desc | mmproj=${if cfg.mmproj_path.is_empty() { "disabled" } else { cfg.mmproj_path }}")
+    let meta = ServerMeta {
+        model_bytes: m.file_len,
+        gpu_alloc_bytes: gpu_alloc_bytes,
+        working_set_bytes: ws_bytes,
+        prefill_chunk: gr.prefill_chunk,
+        quant_label: infer_quant_label(cfg.model_path),
+        d_model: m.config.n_embd,
+        metal4_nax: g.has_metal4_nax(),
+    }
+    let ollama_desc = if !extra_listeners.is_empty() { " | ollama=http://${cfg.host}:${cfg.ollama_port}" } else { "" }
+    std.sys.Stdio.eprintln("glimmer-blood server listening on http://${cfg.host}:${cfg.port}${ollama_desc} | model=${cfg.model_name} | metal4_nax=${g.has_metal4_nax()} | max_prefix=${cfg.max_prefix} | max_tail=${cfg.max_tail} | max_batch=$max_batch | prefill_chunk=${gr.prefill_chunk} | kv=${(gr.kv_bytes() + df_kv) / 1048576} MiB | gpu_alloc=${gpu_alloc_bytes / 1048576} MiB | working_set=${ws_bytes / 1048576} MiB | lru_slots=${cfg.prefix_cache_slots} | dflash=$df_desc | mmproj=${if cfg.mmproj_path.is_empty() { "disabled" } else { cfg.mmproj_path }}")
     if ws_bytes > 0 && gpu_alloc_bytes > ws_bytes {
         std.sys.Stdio.eprintln("WARNING: gpu_alloc (${gpu_alloc_bytes / 1048576} MiB) exceeds macOS Metal recommendedMaxWorkingSetSize (${ws_bytes / 1048576} MiB) — expect heavy paging and slow tok/s!")
         std.sys.Stdio.eprintln("  -> On 16 GB Macs, install the 16 GB Edition (UD-IQ2_XXS, 10.0 GiB): ./scripts/install-16gb.sh")
@@ -1010,37 +1339,58 @@ pub fn serve(cfg: ServeConfig) needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sy
     let q_reqs: Vec<ParsedChat> = []
 
     while true {
+        meta.gpu_alloc_bytes = g.info(2)
         if q_reqs.is_empty() {
-            let client = try { std.sys.Net.accept(listener)? } catch {
-                std.sys.IoError { .. } => continue
-            }
-            let parsed = try { parse_incoming_chat(client, tok, m.config, cfg)? } catch {
-                GpuError { message } => {
-                    std.sys.Stdio.eprintln("request error: $message")
-                    let _e = try send_json(client, "500 Internal Server Error", "{\"error\": {\"message\": ${json_escape_str(message)}}}")
-                    .None
+            if extra_listeners.is_empty() {
+                let client = try { std.sys.Net.accept(listener)? } catch {
+                    std.sys.IoError { .. } => continue
                 }
-            }
-            match parsed {
-                .Some(req) => {
-                    q_fds.push(move client)
-                    q_reqs.push(move req)
+                let parsed = try { parse_incoming_chat(client, tok, m.config, cfg, meta)? } catch {
+                    GpuError { message } => {
+                        std.sys.Stdio.eprintln("request error: $message")
+                        let _e = try send_json(client, "500 Internal Server Error", "{\"error\": {\"message\": ${json_escape_str(message)}}}")
+                        .None
+                    }
                 }
-                .None => {
-                    std.sys.Net.close_quiet(move client)
+                match parsed {
+                    .Some(req) => {
+                        q_fds.push(move client)
+                        q_reqs.push(move req)
+                    }
+                    .None => {
+                        std.sys.Net.close_quiet(move client)
+                        continue
+                    }
+                }
+            } else {
+                drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg, meta)
+                for ol in extra_listeners {
+                    drain_nonblocking(ol, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg, meta)
+                }
+                if q_reqs.is_empty() {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
                     continue
                 }
             }
             // Brief 8ms coalescing window when batching is enabled so bursty concurrent clients land in one r8/r16 wave.
             if max_batch > 1 && !q_reqs[0].has_images {
-                drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg)
+                drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg, meta)
+                for ol in extra_listeners {
+                    drain_nonblocking(ol, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg, meta)
+                }
                 if q_reqs.len() < max_batch.to_u64() {
                     std.sys.Clock.sleep(std.time.Duration { ns: 8_000_000i64 })
-                    drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg)
+                    drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg, meta)
+                    for ol in extra_listeners {
+                        drain_nonblocking(ol, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg, meta)
+                    }
                 }
             }
         } else if max_batch > 1 {
-            drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg)
+            drain_nonblocking(listener, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg, meta)
+            for ol in extra_listeners {
+                drain_nonblocking(ol, mut q_fds, mut q_reqs, max_batch.to_u64(), tok, m.config, cfg, meta)
+            }
         }
 
         // Partition ready requests: take up to `max_batch` text-only requests whose suffixes fit `gr.cap_t`.
@@ -1127,7 +1477,9 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
     let parser = AssistantParser.new()
     let gd = GrammarDrafter.new(tok, req.tool_specs, req.json_mode, req.json_keys, true)
     let comp_toks: u64 = 0
-    if stream { send_sse_headers(fd)? }
+    if stream {
+        if req.ollama_mode { send_ollama_headers(fd)? } else { send_sse_headers(fd)? }
+    }
 
     let c = gr.config
     let df_cycles: u64 = 0
@@ -1150,7 +1502,11 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
             let delta0 = parser.push_token(first_id, fb0, c)
             gd.push_token(first_id, fb0, c)
             if stream && (!delta0.reasoning.is_empty() || !delta0.content.is_empty()) {
-                send_sse_chunk(fd, cfg.model_name, delta0.reasoning, delta0.content, "")?
+                if req.ollama_mode {
+                    send_ollama_chunk(fd, cfg.model_name, delta0.reasoning, delta0.content)?
+                } else {
+                    send_sse_chunk(fd, cfg.model_name, delta0.reasoning, delta0.content, "")?
+                }
             }
             if !is_eog(c, first_id) {
                 let anchor = first_id
@@ -1170,7 +1526,11 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
                         let delta = parser.push_token(next_id, nb, c)
                         gd.push_token(next_id, nb, c)
                         if stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
-                            send_sse_chunk(fd, cfg.model_name, delta.reasoning, delta.content, "")?
+                            if req.ollama_mode {
+                                send_ollama_chunk(fd, cfg.model_name, delta.reasoning, delta.content)?
+                            } else {
+                                send_sse_chunk(fd, cfg.model_name, delta.reasoning, delta.content, "")?
+                            }
                         }
                         if is_eog(c, next_id) || comp_toks.to_u32() >= max_tokens { break true }
                     } else {
@@ -1200,7 +1560,11 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
             let delta = parser.push_token(next_id, nb, c)
             gd.push_token(next_id, nb, c)
             if stream && (!delta.reasoning.is_empty() || !delta.content.is_empty()) {
-                send_sse_chunk(fd, cfg.model_name, delta.reasoning, delta.content, "")?
+                if req.ollama_mode {
+                    send_ollama_chunk(fd, cfg.model_name, delta.reasoning, delta.content)?
+                } else {
+                    send_sse_chunk(fd, cfg.model_name, delta.reasoning, delta.content, "")?
+                }
             }
             if is_eog(c, next_id) { break }
             cur = next_id
@@ -1208,7 +1572,11 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
     }
     let fin = parser.finish()
     if stream && (!fin.reasoning.is_empty() || !fin.content.is_empty()) {
-        send_sse_chunk(fd, cfg.model_name, fin.reasoning, fin.content, "")?
+        if req.ollama_mode {
+            send_ollama_chunk(fd, cfg.model_name, fin.reasoning, fin.content)?
+        } else {
+            send_sse_chunk(fd, cfg.model_name, fin.reasoning, fin.content, "")?
+        }
     }
     if use_df && df_cycles > 0 {
         let mean_acc = (comp_toks - 1).to_f64() / df_cycles.to_f64()
@@ -1218,17 +1586,39 @@ priv fn run_solo_chat(fd: std.os.Fd, req: ParsedChat, g: Gpu, mut gr: Graph, mut
     }
 
     if stream {
-        if !parser.tool_calls.is_empty() {
-            send_sse_tool_calls(fd, cfg.model_name, parser.tool_calls)?
+        if req.ollama_mode {
+            send_ollama_done(fd, cfg.model_name, parser.tool_calls, prompt_toks.to_u64(), comp_toks)?
         } else {
-            send_sse_chunk(fd, cfg.model_name, "", "", "stop")?
+            if !parser.tool_calls.is_empty() {
+                send_sse_tool_calls(fd, cfg.model_name, parser.tool_calls)?
+            } else {
+                send_sse_chunk(fd, cfg.model_name, "", "", "stop")?
+            }
+            send_sse_usage(fd, cfg.model_name, prompt_toks.to_u64(), cached_toks.to_u64(), comp_toks)?
+            send_all(fd, "data: [DONE]\n\n")?
         }
-        send_sse_usage(fd, cfg.model_name, prompt_toks.to_u64(), cached_toks.to_u64(), comp_toks)?
-        send_all(fd, "data: [DONE]\n\n")?
     } else {
-        let body = build_completion_json(cfg.model_name, parser, prompt_toks.to_u64(), cached_toks.to_u64(), comp_toks)
+        let body = if req.ollama_mode {
+            build_ollama_completion_json(cfg.model_name, parser, prompt_toks.to_u64(), comp_toks)
+        } else {
+            build_completion_json(cfg.model_name, parser, prompt_toks.to_u64(), cached_toks.to_u64(), comp_toks)
+        }
         send_json(fd, "200 OK", body)?
     }
+}
+
+test "Ollama discovery JSON builders produce valid payloads" {
+    assert infer_quant_label("/models/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf") == "UD-IQ2_XXS"
+    assert infer_quant_label("/models/Muse-Glimmer-1.5-30B-UD-Q2_K_XL.gguf") == "UD-Q2_K_XL"
+    let tags = build_ollama_tags_json("muse-glimmer-1.5-30b-rlm", 10740580128, "UD-IQ2_XXS")
+    assert tags.contains("muse-glimmer-1.5-30b-rlm:latest")
+    assert tags.contains("UD-IQ2_XXS")
+    let show = build_ollama_show_json(32768, 4096, "UD-IQ2_XXS", true)
+    assert show.contains("\"vision\"")
+    assert show.contains("\"thinking\"")
+    assert show.contains("\"tools\"")
+    let ps = build_ollama_ps_json("muse-glimmer-1.5-30b-rlm", 10995116277, "UD-IQ2_XXS")
+    assert ps.contains("size_vram")
 }
 
 test "prefix LRU helpers honor SWA ring headroom" {

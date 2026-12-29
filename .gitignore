@@ -13,6 +13,7 @@ models/
 .blood/
 target/
 build/
+dist/
 
 # OS & Python cache
 .DS_Store
